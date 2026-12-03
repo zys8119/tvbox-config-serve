@@ -99,9 +99,60 @@ app.get("/vod", (req: Request, res: Response) => {
   });
 });
 app.get("/lxtv/api", async (req: Request, res: Response) => {
-  const { t, pg } = req.query;
-  // ac=detail 返回详情，否则返回分类列表
+  const { t, pg, f } = req.query;
+  // 子分类配置：filters 按 type_id 区分，key 为参数名，value 为可选项
+  const subFilters = [
+    {
+      key: "class",
+      name: "剧情",
+      value: [{ n: "喜剧", v: "喜剧" }],
+    },
+    {
+      key: "area",
+      name: "地区",
+      value: [
+        { n: "全部", v: "" },
+        { n: "大陆", v: "大陆" },
+        { n: "香港", v: "香港" },
+        { n: "台湾", v: "台湾" },
+        { n: "美国", v: "美国" },
+        { n: "韩国", v: "韩国" },
+        { n: "日本", v: "日本" },
+      ],
+    },
+    {
+      key: "year",
+      name: "年份",
+      value: [
+        { n: "全部", v: "" },
+        { n: "2026", v: "2026" },
+        { n: "2025", v: "2025" },
+        { n: "2024", v: "2024" },
+        { n: "2023", v: "2023" },
+      ],
+    },
+    {
+      key: "sort",
+      name: "排序",
+      value: [
+        { n: "最新", v: "time" },
+        { n: "最热", v: "hot" },
+        { n: "评分", v: "score" },
+      ],
+    },
+  ];
   if (t) {
+    // 带上子分类参数后的列表，f 形如 {"class":"喜剧","area":"大陆","year":"2024"}
+    let selected: Record<string, string> = {};
+    try {
+      selected = f ? JSON.parse(String(f)) : {};
+    } catch {
+      selected = {};
+    }
+    const desc = Object.entries(selected)
+      .filter(([, v]) => v)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(" ");
     return res.json({
       code: 1,
       msg: "ok",
@@ -112,7 +163,7 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
       list: [
         {
           vod_id: "1",
-          vod_name: `分类：${t} 第${Number(pg) || 1}页`,
+          vod_name: `分类：${t}${desc ? `（${desc}）` : ""} 第${Number(pg) || 1}页`,
           vod_pic:
             "https://gips0.baidu.com/it/u=1690853528,2506870245&fm=3028&app=3028&f=JPEG&fmt=auto?w=1024&h=1024",
           vod_remarks: "更新至03集",
@@ -129,7 +180,12 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
       { type_id: "3", type_name: "综艺" },
       { type_id: "4", type_name: "动漫" },
     ],
-    filters: {},
+    filters: {
+      "1": subFilters,
+      "2": subFilters,
+      "3": subFilters,
+      "4": subFilters,
+    },
     list: [],
   });
 });
