@@ -6,15 +6,15 @@
       "key": "lxtv",
       "name": "落雪TV",
       "type": 1,
-      "api": "http://127.0.0.1:3333/lxtv/api",
-      "playUrl": "http://127.0.0.1:3333/lxtv/parse?url="
+      "api": "http://127.0.0.1:7228/lxtv/api",
+      "playUrl": "http://127.0.0.1:7228/lxtv/parse?url="
     }
   ],
   "parses": [
     {
       "name": "默认解析",
       "type": 1,
-      "url": "http://127.0.0.1:3333/lxtv/parse?url=",
+      "url": "http://127.0.0.1:7228/lxtv/parse?url=",
       "flag": [
         "qq",
         "qiyi",
