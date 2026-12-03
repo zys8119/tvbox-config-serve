@@ -107,6 +107,7 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
   // 搜索
   if (wd) {
     const page = Number(pg) || 1;
+
     const { data: searchData } = await axios.get(
       "https://tv.lxyy.club/api/proxy.php",
       {
@@ -122,16 +123,14 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
         params: {
           action: "posters",
           items: JSON.stringify(
-            results.map((item) => ({ source: item.source, id: item.id })),
+            results
+              .filter((row) => row && row.source && row.id && !row.pic)
+              .slice(0, 40)
+              .map((row) => ({ source: row.source, id: row.id })),
           ),
         },
       },
     );
-    const posterItems: any[] = posterData.items ?? posterData.results ?? [];
-    const pics = new Map<string, string>(
-      posterItems.map((item) => [`${item.source}|${item.id}`, item.pic]),
-    );
-
     // 按源分组：同一来源的结果排在一起，源顺序优先取配置里的 source_order
     const { data: configData } = await axios.get(
       "https://tv.lxyy.club/api/proxy.php",
@@ -139,6 +138,11 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
     );
     const sourceOrder: string[] =
       configData.source_order ?? Object.keys(configData.sources ?? {});
+    const posterItems: any[] = posterData.items ?? posterData.results ?? [];
+    const pics = new Map<string, string>(
+      posterItems.map((item) => [`${item.source}|${item.id}`, item.pic]),
+    );
+
     const grouped = lodash.groupBy(results, "source");
     const orderedResults = [
       ...sourceOrder.filter((source) => grouped[source]),
@@ -173,9 +177,9 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
         cv: version,
       },
     });
-    let data = {};
+    let detail = {} as any;
     if (source && id) {
-      data = await axios({
+      detail = await axios({
         url: `https://tv.lxyy.club/api/proxy.php`,
         method: "get",
         params: {
@@ -183,9 +187,11 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
           source,
           id,
         },
+      }).then((res) => {
+        return lodash.get(res.data, "details[0]", {});
       });
     } else {
-      data = await axios({
+      detail = await axios({
         url: `https://tv.lxyy.club/api/tmdb.php`,
         method: "get",
         params: {
@@ -197,10 +203,9 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
           include_image_language: "zh,null,en",
           cv: version,
         },
-      });
+      }).then((res) => res.data);
     }
-    console.log(data);
-    const detail = data as any;
+    console.log(detail);
     const date = String(detail.release_date ?? detail.first_air_date ?? "");
     const poster = detail.poster_path ?? detail.backdrop_path ?? "";
     const genres = (detail.genres ?? []).map((g: any) => g.name).join(",");
