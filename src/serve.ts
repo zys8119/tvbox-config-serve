@@ -157,15 +157,27 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
   const { data } = await axios.get(
     `https://tv.lxyy.club/api/ranking.php?ca=${version}`,
   );
-  console.log(data.items);
+
+  // 榜单数据字段 -> TVBox 影片字段
+  const all = (data.items ?? []).map((item: any) => ({
+    vod_id: String(item.tmdbId),
+    vod_name: String(item.title ?? ""),
+    vod_pic: item.posterPath
+      ? `https://image.tmdb.org/t/p/w500${item.posterPath}`
+      : LX_PIC,
+    vod_remarks: item.mediaType === "tv" ? "剧集" : "电影",
+  }));
+
+  const list = all.slice((page - 1) * limit, page * limit);
+
   return res.json({
     code: 1,
     msg: "ok",
     page,
-    pagecount: 0,
+    pagecount: Math.max(1, Math.ceil(all.length / limit)),
     limit,
-    total: data.items.length,
-    list: data.items,
+    total: all.length,
+    list,
   });
 });
 
