@@ -25,12 +25,12 @@ app.get("/", async (req: Request, res: Response) => {
     { params: { action: "config", cv: version } },
   );
   const json = fs.readJsonSync(import.meta.dirname + "/tvbox.json");
-  json.parses = Object.values(configData.sources).map((e: any) => ({
-    name: e.name,
-    type: 1,
-    url: e.player_api,
-    flag: [],
-  }));
+  // json.parses = configData.official_routes.map((e: any) => ({
+  //   name: e.name,
+  //   type: 1,
+  //   url: e.api,
+  //   flag: ["qq"],
+  // }));
   return res.json(json);
 });
 const res = await axios.get("https://tv.lxyy.club/api/public-cache.php");
@@ -115,6 +115,11 @@ function buildCatalogFilters(
 
 app.get("/lxtv/api", async (req: Request, res: Response) => {
   const { t, pg, f, ids, ac, wd } = req.query;
+  // 按源分组：同一来源的结果排在一起，源顺序优先取配置里的 source_order
+  const { data: configData } = await axios.get(
+    "https://tv.lxyy.club/api/proxy.php",
+    { params: { action: "config", cv: version } },
+  );
   // 搜索
   if (wd) {
     const page = Number(pg) || 1;
@@ -141,11 +146,7 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
         },
       },
     );
-    // 按源分组：同一来源的结果排在一起，源顺序优先取配置里的 source_order
-    const { data: configData } = await axios.get(
-      "https://tv.lxyy.club/api/proxy.php",
-      { params: { action: "config", cv: version } },
-    );
+
     const sourceOrder: string[] =
       configData.source_order ?? Object.keys(configData.sources ?? {});
     const posterItems: any[] = posterData.items ?? posterData.results ?? [];
@@ -207,6 +208,7 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
             .join("#"),
         )
         .join("$$$");
+      // console.log(playUrl, configData.official_routes);
       return res.json({
         code: 1,
         msg: "ok",
@@ -337,7 +339,9 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
   });
 });
 
-app.get("/lxtv/parse", async (req: Request, res: Response) => {});
+app.get("/lxtv/parse", async (req: Request, res: Response) => {
+  console.log(3333);
+});
 
 app.listen(port, () => {
   console.log(`Example app listening at http://localhost:${port}`);
