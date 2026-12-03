@@ -1,4 +1,5 @@
 import axios from "axios";
+import * as cheerio from "cheerio";
 import express, { Request, Response, NextFunction } from "express";
 import fs from "fs-extra";
 import chalk from "chalk";
@@ -147,6 +148,22 @@ const lxtvVideos: LxVod[] = [
   },
 ];
 
+/** 使用 cheerio 解析首页 HTML，从侧边栏分类按钮中提取影视分类 */
+function parseLxtvClasses(
+  html: string,
+): { type_id: string; type_name: string }[] {
+  const $ = cheerio.load(html);
+  const classes: { type_id: string; type_name: string }[] = [];
+  $("script").each((_, el) => {
+    const script = $(el).text().trim();
+    if (!/CESHI_WEBHOME_SETTINGS/.test(script)) return;
+    const match = /CESHI_WEBHOME_SETTINGS = (?:.*);/.exec(script);
+    console.log(match);
+  });
+  console.log(classes);
+  return classes;
+}
+
 app.get("/lxtv/api", async (req: Request, res: Response) => {
   const { t, pg, f, ids } = req.query;
 
@@ -175,11 +192,10 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
     });
   }
 
-  // 首页：返回分类，以及每个分类下的子分类筛选项
+  // 首页：解析 HTML 得到分类，并返回每个分类下的子分类筛选项
   if (!t) {
     const { data } = await axios.get("https://tv.lxyy.club/");
-    console.log(data.match(/CESHI_WEBHOME_SETTINGS/));
-    const lxtvClasses = [] as { type_id: string; type_name: string }[];
+    const lxtvClasses = parseLxtvClasses(String(data));
     return res.json({
       code: 1,
       msg: "ok",
