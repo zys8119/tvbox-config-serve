@@ -19,8 +19,19 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   );
   next();
 });
-app.get("/", (req: Request, res: Response) => {
-  return res.json(fs.readJsonSync(import.meta.dirname + "/tvbox.json"));
+app.get("/", async (req: Request, res: Response) => {
+  const { data: configData } = await axios.get(
+    "https://tv.lxyy.club/api/proxy.php",
+    { params: { action: "config", cv: version } },
+  );
+  const json = fs.readJsonSync(import.meta.dirname + "/tvbox.json");
+  json.parses = Object.values(configData.sources).map((e: any) => ({
+    name: e.name,
+    type: 1,
+    url: e.player_api,
+    flag: [],
+  }));
+  return res.json(json);
 });
 const res = await axios.get("https://tv.lxyy.club/api/public-cache.php");
 const { version } = res.data;
@@ -133,7 +144,7 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
     // 按源分组：同一来源的结果排在一起，源顺序优先取配置里的 source_order
     const { data: configData } = await axios.get(
       "https://tv.lxyy.club/api/proxy.php",
-      { params: { action: "config" } },
+      { params: { action: "config", cv: version } },
     );
     const sourceOrder: string[] =
       configData.source_order ?? Object.keys(configData.sources ?? {});
