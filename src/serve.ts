@@ -494,6 +494,9 @@ let parseState: { target: string; controller: AbortController } | null = null;
 let playbackSession: { key: string; id: string } | null = null;
 let playbackIdSeed = 0;
 
+/** 上次输出 H.264 的解析线路，下次优先使用，避免每次都重新探测编码 */
+let preferredRouteId: string | null = null;
+
 /** 同一剧集复用同一个会话，切换剧集才创建新会话 */
 function ensurePlaybackSession(key: string): string {
   if (playbackSession && playbackSession.key === key) {
@@ -636,13 +639,11 @@ function rewriteManifestForSession(
     .join("\n");
 }
 
-/** 拉取 m3u8 并按当前播放会话改写后返回；新会话会让旧会话的分片请求失效 */
-async function sendSessionManifest(
-  res: Response,
+/** 拉取 m3u8 文本 */
+async function fetchManifestText(
   manifestUrl: string,
-  sessionKey: string,
   signal?: AbortSignal,
-): Promise<boolean> {
+): Promise<string | null> {
   try {
     const { data } = await axios.get<string>(manifestUrl, {
       responseType: "text",
@@ -654,16 +655,87 @@ async function sendSessionManifest(
       },
     });
     const text = String(data ?? "");
-    if (!text.startsWith("#EXTM3U")) return false;
-
-    const sessionId = ensurePlaybackSession(sessionKey);
-    res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
-    res.setHeader("Cache-Control", "no-cache");
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.send(rewriteManifestForSession(text, manifestUrl, sessionId));
-    return true;
+    return text.startsWith("#EXTM3U") ? text : null;
   } catch {
-    return false;
+    return null;
+  }
+}
+
+/** 按当前播放会话改写清单并返回 */
+function sendManifestText(
+  res: Response,
+  text: string,
+  manifestUrl: string,
+  sessionKey: string,
+): void {
+  const sessionId = ensurePlaybackSession(sessionKey);
+  res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.send(rewriteManifestForSession(text, manifestUrl, sessionId));
+}
+
+/** 拉取 m3u8 并按当前播放会话改写后返回；新会话会让旧会话的分片请求失效 */
+async function sendSessionManifest(
+  res: Response,
+  manifestUrl: string,
+  sessionKey: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const text = await fetchManifestText(manifestUrl, signal);
+  if (!text) return false;
+  sendManifestText(res, text, manifestUrl, sessionKey);
+  return true;
+}
+
+/**
+ * 探测 m3u8 首个分片的视频编码。
+ * 部分设备的播放器解不了 H.265，会表现为只有声音没画面。
+ */
+async function detectCodec(
+  manifestUrl: string,
+  text: string,
+  signal?: AbortSignal,
+  depth = 0,
+): Promise<"H264" | "H265" | "unknown"> {
+  if (depth > 2) return "unknown";
+  const base = new URL(manifestUrl);
+  const first = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line && !line.startsWith("#"));
+  if (!first) return "unknown";
+
+  let segmentUrl: string;
+  try {
+    segmentUrl = new URL(first, base).href;
+  } catch {
+    return "unknown";
+  }
+
+  // master 清单：继续取下一层
+  if (/\.m3u8(\?|$)/i.test(segmentUrl)) {
+    const sub = await fetchManifestText(segmentUrl, signal);
+    return sub ? detectCodec(segmentUrl, sub, signal, depth + 1) : "unknown";
+  }
+
+  try {
+    const { data } = await axios.get<ArrayBuffer>(segmentUrl, {
+      responseType: "arraybuffer",
+      timeout: 15000,
+      signal,
+      headers: {
+        Range: "bytes=0-400000",
+        "User-Agent": "okhttp/3.12.1",
+      },
+      validateStatus: () => true,
+    });
+    const buf = Buffer.from(data);
+    if (buf.includes(Buffer.from("0000000167", "hex"))) return "H264";
+    if (buf.includes(Buffer.from("000000014001", "hex"))) return "H265";
+    return "unknown";
+  } catch {
+    return "unknown";
   }
 }
 
@@ -815,9 +887,18 @@ app.get(
         episodes.find((item: any) => item.url === target)?.playback_grant ?? "";
       if (!grant) throw new Error("未找到该剧集的播放授权");
 
-      // 3. 依次尝试 JSON 解析线路，拿到真实 m3u8
+      // 3. 依次尝试 JSON 解析线路，优先选 H.264 线路
+      //    H.265 在部分设备上只能出声、没有画面
       const routes = await fetchJsonRoutes(signal);
+      if (preferredRouteId) {
+        routes.sort((a, b) =>
+          a.id === preferredRouteId ? -1 : b.id === preferredRouteId ? 1 : 0,
+        );
+      }
+
       let lastError = "解析播放地址失败";
+      let hevcCandidate: { text: string; url: string } | null = null;
+
       for (const route of routes) {
         try {
           const authorization = await fetchAuthorization(
@@ -839,19 +920,41 @@ app.get(
           if (!isLatest()) {
             return res.status(204).end();
           }
-          // m3u8 直接返回重写后的清单，避免播放器对 302 相对分片的处理差异
-          if (
-            /\.m3u8(\?|$)/i.test(playUrl) &&
-            (await sendSessionManifest(res, playUrl, targetKey, signal))
-          ) {
-            return;
+
+          if (!/\.m3u8(\?|$)/i.test(playUrl)) {
+            return res.redirect(playUrl);
           }
+
+          const text = await fetchManifestText(playUrl, signal);
+          if (!text) {
+            lastError = "获取播放清单失败";
+            continue;
+          }
+
+          const codec = await detectCodec(playUrl, text, signal);
           if (!isLatest()) return res.status(204).end();
-          return res.redirect(playUrl);
+
+          // H.265 先记下，继续找支持 H.264 的线路
+          if (codec === "H265") {
+            if (!hevcCandidate) {
+              hevcCandidate = { text, url: playUrl };
+            }
+            continue;
+          }
+
+          preferredRouteId = route.id;
+          sendManifestText(res, text, playUrl, targetKey);
+          return;
         } catch (error) {
           if (!isLatest()) return res.status(204).end();
           lastError = (error as Error).message;
         }
+      }
+
+      // 所有线路都是 H.265，只能返回其中一个（设备支持 HEVC 时仍可播放）
+      if (hevcCandidate) {
+        sendManifestText(res, hevcCandidate.text, hevcCandidate.url, targetKey);
+        return;
       }
       return res.status(502).send(lastError);
     } catch (error) {
