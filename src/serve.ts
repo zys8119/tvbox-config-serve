@@ -142,19 +142,13 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
     const grouped = lodash.groupBy(results, "source");
     const orderedResults = [
       ...sourceOrder.filter((source) => grouped[source]),
-      ...Object.keys(grouped).filter(
-        (source) => !sourceOrder.includes(source),
-      ),
+      ...Object.keys(grouped).filter((source) => !sourceOrder.includes(source)),
     ].flatMap((source) => grouped[source]);
-
     const list = orderedResults.map((item) => ({
       vod_id: JSON.stringify({ source: item.source, id: item.id }),
       vod_name: String(item.name ?? ""),
-      vod_pic:
-        pics.get(`${item.source}|${item.id}`) || item.pic || LX_PIC,
-      vod_remarks: [item.source_name, item.remarks]
-        .filter(Boolean)
-        .join(" · "),
+      vod_pic: pics.get(`${item.source}|${item.id}`) || item.pic || LX_PIC,
+      vod_remarks: [item.source_name, item.remarks].filter(Boolean).join(" · "),
     }));
 
     return res.json({
@@ -169,20 +163,8 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
   }
   // 详情：ac=detail&ids=<vod_id>
   if (ids && ac === "detail") {
-    const { mediaType, tmdbId } = JSON.parse(ids as string);
-    const { data } = await axios({
-      url: `https://tv.lxyy.club/api/tmdb.php`,
-      method: "get",
-      params: {
-        path: `/${mediaType}/${tmdbId}`,
-        api_key: "server-configured",
-        language: "zh-CN",
-        append_to_response:
-          mediaType === "tv" ? "credits,images,season/1" : "credits,images",
-        include_image_language: "zh,null,en",
-        cv: version,
-      },
-    });
+    const { mediaType, tmdbId, source, id } = JSON.parse(ids as string);
+
     const { data: config } = await axios({
       url: `https://tv.lxyy.club/api/proxy.php`,
       method: "get",
@@ -191,7 +173,33 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
         cv: version,
       },
     });
-
+    let data = {};
+    if (source && id) {
+      data = await axios({
+        url: `https://tv.lxyy.club/api/proxy.php`,
+        method: "get",
+        params: {
+          action: `detail`,
+          source,
+          id,
+        },
+      });
+    } else {
+      data = await axios({
+        url: `https://tv.lxyy.club/api/tmdb.php`,
+        method: "get",
+        params: {
+          path: `/${mediaType}/${tmdbId}`,
+          api_key: "server-configured",
+          language: "zh-CN",
+          append_to_response:
+            mediaType === "tv" ? "credits,images,season/1" : "credits,images",
+          include_image_language: "zh,null,en",
+          cv: version,
+        },
+      });
+    }
+    console.log(data);
     const detail = data as any;
     const date = String(detail.release_date ?? detail.first_air_date ?? "");
     const poster = detail.poster_path ?? detail.backdrop_path ?? "";
