@@ -201,10 +201,18 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
       const playFrom = groups
         .map((group) => group.group || detail.source_name || detail.source)
         .join("$$$");
+
+      // 所有剧集都包装成本地解析地址，强制走 /lxtv/parse
+      const wrap = (url: string) =>
+        `http://127.0.0.1:${port}/lxtv/parse?source=${encodeURIComponent(
+          String(parsed.source),
+        )}&id=${encodeURIComponent(String(parsed.id))}&url=${encodeURIComponent(
+          url,
+        )}`;
       const playUrl = groups
         .map((group) =>
           group
-            .episodes!.map((ep) => `${ep.name ?? ""}$${ep.url ?? ""}`)
+            .episodes!.map((ep) => `${ep.name ?? ""}$${wrap(ep.url ?? "")}`)
             .join("#"),
         )
         .join("$$$");
@@ -339,10 +347,162 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
   });
 });
 
-app.get("/lxtv/parse", async (req: Request, res: Response) => {
-  return res.redirect(
-    "https://tv.lxyy.club/json-player.php?route=official_musbpyqz&url=https%3A%2F%2Fv.qq.com%2Fx%2Fcover%2Fmzc002004cljbwx%2Fd4100ddl7f3.html&source=qilin&grant=1796301971.cXE.e77a1cc7c754045776a477e7c67588d8927c1fb367dc32ce2eefd3ea4898a968",
+const SITE_BASE = "https://tv.lxyy.club";
+
+interface OfficialRoute {
+  id: string;
+  type: string;
+  player_codes?: string[];
+  player_codes_enabled?: boolean;
+}
+
+/** 创建播放会话，返回后续请求要用的 Cookie */
+async function createPlaybackCookie(): Promise<string> {
+  const { headers } = await axios.post(
+    `${SITE_BASE}/api/playback-session.php`,
   );
+  const cookies: string[] = headers["set-cookie"] ?? [];
+  return cookies.map((item) => String(item).split(";")[0]).join("; ");
+}
+
+/** 带会话拉取采集源详情（这样才能拿到 playback_grant） */
+async function fetchSourceDetail(source: string, id: string, cookie: string) {
+  const { data } = await axios.get(`${SITE_BASE}/api/proxy.php`, {
+    params: { action: "detail", source, id },
+    headers: { Cookie: cookie },
+  });
+  return lodash.get(data, "details[0]", {});
+}
+
+/** 获取站点的 JSON 解析线路 */
+async function fetchJsonRoutes(): Promise<OfficialRoute[]> {
+  const { data } = await axios.get(`${SITE_BASE}/api/proxy.php`, {
+    params: { action: "config", cv: version },
+  });
+  return (data.official_routes ?? []).filter(
+    (route: any) => route.type === "json" && route.id,
+  );
+}
+
+/** 打开 json-player 页，取出 data-authorization */
+async function fetchAuthorization(
+  route: string,
+  url: string,
+  source: string,
+  grant: string,
+  cookie: string,
+): Promise<string> {
+  const { data } = await axios.get(`${SITE_BASE}/json-player.php`, {
+    params: { route, url, source, grant },
+    headers: { Cookie: cookie },
+  });
+  const $ = cheerio.load(String(data));
+  const authorization = $("#player").attr("data-authorization") ?? "";
+  const error = $("#player").attr("data-authorization-error") ?? "";
+  if (!authorization || error) {
+    throw new Error(error || "未获取到播放授权");
+  }
+  return authorization;
+}
+
+/** 用 authorization 换取真实播放地址 */
+async function resolvePlayUrl(
+  route: string,
+  url: string,
+  source: string,
+  authorization: string,
+  cookie: string,
+): Promise<string> {
+  const { data } = await axios.post(
+    `${SITE_BASE}/api/json-parse.php`,
+    { route, url, source, authorization },
+    { headers: { Cookie: cookie, "Content-Type": "application/json" } },
+  );
+  if (!data?.success || !data.url) {
+    throw new Error(data?.message || "解析播放地址失败");
+  }
+  return String(data.url);
+}
+
+app.get("/lxtv/parse", async (req: Request, res: Response) => {
+  // 兼容两种入参：
+  // 1. 详情包装地址：/lxtv/parse?source=&id=&url=
+  // 2. TVBox 拼接：/lxtv/parse?url=<包装地址>
+  let source = String(req.query.source ?? "");
+  let id = String(req.query.id ?? "");
+  let target = String(req.query.url ?? "");
+
+  const marker = "/lxtv/parse?url=";
+  const pos = req.originalUrl.indexOf(marker);
+  if (pos >= 0) {
+    try {
+      const wrapper = new URL(req.originalUrl.slice(pos + marker.length));
+      if (wrapper.pathname === "/lxtv/parse") {
+        source = wrapper.searchParams.get("source") ?? "";
+        id = wrapper.searchParams.get("id") ?? "";
+        target = wrapper.searchParams.get("url") ?? "";
+      } else {
+        target = wrapper.href;
+      }
+    } catch {
+      // 解析失败时沿用上面的 query 参数
+    }
+  }
+
+  if (!target) {
+    return res.status(400).send("缺少播放地址");
+  }
+
+  // 直链直接播放
+  if (/\.(m3u8|mp4|flv|avi|mkv|rm|wmv|mpg)(\?.*)?$/i.test(target)) {
+    return res.redirect(target);
+  }
+  if (!source || !id) {
+    return res.redirect(target);
+  }
+
+  try {
+    // 1. 建会话，拿 Cookie
+    const cookie = await createPlaybackCookie();
+    if (!cookie) throw new Error("获取播放会话失败");
+
+    // 2. 拉详情，找到当前剧集的 playback_grant
+    const detail: any = await fetchSourceDetail(source, id, cookie);
+    const episodes = (detail.episodes ?? []).flatMap(
+      (group: any) => group.episodes ?? [],
+    );
+    const grant =
+      episodes.find((item: any) => item.url === target)?.playback_grant ?? "";
+    if (!grant) throw new Error("未找到该剧集的播放授权");
+
+    // 3. 依次尝试 JSON 解析线路，拿到真实 m3u8
+    const routes = await fetchJsonRoutes();
+    let lastError = "解析播放地址失败";
+    for (const route of routes) {
+      try {
+        const authorization = await fetchAuthorization(
+          route.id,
+          target,
+          source,
+          grant,
+          cookie,
+        );
+        const playUrl = await resolvePlayUrl(
+          route.id,
+          target,
+          source,
+          authorization,
+          cookie,
+        );
+        return res.redirect(playUrl);
+      } catch (error) {
+        lastError = (error as Error).message;
+      }
+    }
+    return res.status(502).send(lastError);
+  } catch (error) {
+    return res.status(502).send((error as Error).message);
+  }
 });
 
 app.listen(port, () => {
