@@ -13,7 +13,32 @@
     {
       "name": "默认解析",
       "type": 1,
-      "url": "http://127.0.0.1:3333/lxtv/parse?url="
+      "url": "http://127.0.0.1:3333/lxtv/parse?url=",
+      "flag": [
+        "qq",
+        "qiyi",
+        "iqiyi",
+        "youku",
+        "bilibili",
+        "mgtv",
+        "rrmj",
+        "hmdj"
+      ]
+    },
+    {
+      "name": "LX解析播放鬋",
+      "type": 1,
+      "url": "https://jx.lxyy.club/index.php?url=",
+      "flag": [
+        "qq",
+        "qiyi",
+        "iqiyi",
+        "youku",
+        "bilibili",
+        "mgtv",
+        "rrmj",
+        "hmdj"
+      ]
     }
   ],
   "rules": [],
