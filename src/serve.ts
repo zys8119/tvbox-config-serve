@@ -275,6 +275,8 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
     const title = String(detail.title ?? detail.name ?? "");
     let playFrom = "";
     let playUrl = "";
+    // 若采集源能匹配到，优先用采集源详情，保证与搜索进入的详情页展示一致
+    let sourceDetail: any = null;
     if (title) {
       try {
         const { data: searchData } = await axios.get(
@@ -286,6 +288,13 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
             .replace(/[\s·:：\-—_()（）[\]【】]/g, "")
             .toLowerCase();
         const wanted = normalized(title);
+        // 与搜索列表保持同样的源顺序，保证详情信息取自同一个源
+        const sourceOrder: string[] =
+          configData.source_order ?? Object.keys(configData.sources ?? {});
+        const sourceRank = (source: string) => {
+          const index = sourceOrder.indexOf(source);
+          return index < 0 ? sourceOrder.length : index;
+        };
 
         const candidates = (searchData.results ?? [])
           .filter((item: any) => item?.source && item?.id)
@@ -297,9 +306,15 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
           }))
           .filter(({ item }) => {
             const name = normalized(item.name);
-            return name === wanted || name.includes(wanted) || wanted.includes(name);
+            return (
+              name === wanted || name.includes(wanted) || wanted.includes(name)
+            );
           })
-          .sort((a, b) => b.score - a.score);
+          .sort(
+            (a, b) =>
+              sourceRank(a.item.source) - sourceRank(b.item.source) ||
+              b.score - a.score,
+          );
 
         // 同一采集源只取一条最匹配的结果
         const picked: any[] = [];
@@ -333,6 +348,9 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
             }
           }),
         );
+
+        // 排序后的第一条就是最匹配的采集源详情
+        sourceDetail = resolved.find((entry) => entry)?.detail ?? null;
 
         const lines: { from: string; urls: string[] }[] = [];
         for (const entry of resolved) {
@@ -372,19 +390,23 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
       list: [
         {
           vod_id: String(ids),
-          vod_name: detail.title ?? detail.name ?? "",
-          vod_pic: poster ? `https://image.tmdb.org/t/p/w500${poster}` : LX_PIC,
-          vod_remarks: detail.vote_average
-            ? `评分 ${detail.vote_average}`
-            : String(detail.status ?? ""),
-          vod_year: year,
-          vod_area: areas.join(" / "),
-          vod_lang: langs.join(" / "),
-          vod_class: genres,
-          vod_tag: genres,
-          vod_actor: actors.join(","),
-          vod_director: directors.join(","),
-          vod_content: String(detail.overview ?? ""),
+          vod_name: sourceDetail?.name || detail.title || detail.name || "",
+          vod_pic:
+            sourceDetail?.pic ||
+            (poster ? `https://image.tmdb.org/t/p/w500${poster}` : LX_PIC),
+          vod_remarks:
+            sourceDetail?.remarks ||
+            (detail.vote_average
+              ? `评分 ${detail.vote_average}`
+              : String(detail.status ?? "")),
+          vod_year: String(sourceDetail?.year || year),
+          vod_area: sourceDetail?.area || areas.join(" / "),
+          vod_lang: sourceDetail?.lang || langs.join(" / "),
+          vod_class: sourceDetail?.type || genres,
+          vod_tag: sourceDetail?.type || genres,
+          vod_actor: sourceDetail?.actor || actors.join(","),
+          vod_director: sourceDetail?.director || directors.join(","),
+          vod_content: sourceDetail?.content || String(detail.overview ?? ""),
           vod_play_from: playFrom,
           vod_play_url: playUrl,
         },
