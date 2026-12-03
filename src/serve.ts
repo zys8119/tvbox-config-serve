@@ -3,6 +3,8 @@ import * as cheerio from "cheerio";
 import express, { Request, Response, NextFunction } from "express";
 import fs from "fs-extra";
 import chalk from "chalk";
+import lodash from "lodash";
+
 await Promise.resolve();
 const app = express();
 const port = 3333;
@@ -153,14 +155,27 @@ function parseLxtvClasses(
   html: string,
 ): { type_id: string; type_name: string }[] {
   const $ = cheerio.load(html);
-  const classes: { type_id: string; type_name: string }[] = [];
+  let classes: { type_id: string; type_name: string }[] = [];
   $("script").each((_, el) => {
     const script = $(el).text().trim();
-    if (!/CESHI_WEBHOME_SETTINGS/.test(script)) return;
-    const match = /CESHI_WEBHOME_SETTINGS = (?:.*);/.exec(script);
-    console.log(match);
+    const matched = /(?:CESHI_WEBHOME_SETTINGS\s*=\s*(.*);)/.exec(script) || [];
+    const settings = matched?.[1] ? JSON.parse(matched[1]) : {};
+    classes = classes.concat(
+      lodash
+        .get(settings, "sidebar.items", [])
+        .filter(
+          (e: any) =>
+            e.enabled &&
+            e.type === "internal" &&
+            ["推荐", "片单", "电影", "剧集", "动漫"].includes(e.title),
+        )
+        .map((e: any) => ({
+          ...e,
+          type_id: e.id,
+          type_name: e.title,
+        })),
+    );
   });
-  console.log(classes);
   return classes;
 }
 
