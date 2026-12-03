@@ -196,7 +196,6 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
             .join("#"),
         )
         .join("$$$");
-
       return res.json({
         code: 1,
         msg: "ok",
