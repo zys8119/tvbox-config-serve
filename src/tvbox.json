@@ -3,23 +3,17 @@
   "wallpaper": "http://饭太硬.ga/深色壁纸/api.php",
   "sites": [
     {
-      "key": "my_site",
-      "name": "我的影视站",
+      "key": "lxtv",
+      "name": "落雪TV",
       "type": 1,
-      "api": "http://127.0.0.1:3333"
-    },
-    {
-      "key": "my_site2",
-      "name": "我的影视站2",
-      "type": 1,
-      "api": "http://127.0.0.1:3333"
+      "api": "http://127.0.0.1:3333/lxtv/api"
     }
   ],
   "parses": [
     {
       "name": "默认解析",
       "type": 1,
-      "url": "http://127.0.0.1:3333/parse?url="
+      "url": "http://127.0.0.1:3333/lxtv/parse?url="
     }
   ],
   "rules": [],

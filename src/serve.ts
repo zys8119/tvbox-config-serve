@@ -98,6 +98,41 @@ app.get("/vod", (req: Request, res: Response) => {
     },
   });
 });
+app.get("/lxtv/api", async (req: Request, res: Response) => {
+  const { t, pg } = req.query;
+  // ac=detail 返回详情，否则返回分类列表
+  if (t) {
+    return res.json({
+      code: 1,
+      msg: "ok",
+      page: Number(pg) || 1,
+      pagecount: 1,
+      limit: 20,
+      total: 1,
+      list: [
+        {
+          vod_id: "1",
+          vod_name: `分类：${t} 第${Number(pg) || 1}页`,
+          vod_pic:
+            "https://gips0.baidu.com/it/u=1690853528,2506870245&fm=3028&app=3028&f=JPEG&fmt=auto?w=1024&h=1024",
+          vod_remarks: "更新至03集",
+        },
+      ],
+    });
+  }
+  res.json({
+    code: 1,
+    msg: "ok",
+    class: [
+      { type_id: "1", type_name: "电影" },
+      { type_id: "2", type_name: "电视剧" },
+      { type_id: "3", type_name: "综艺" },
+      { type_id: "4", type_name: "动漫" },
+    ],
+    filters: {},
+    list: [],
+  });
+});
 app.listen(port, () => {
   console.log(`Example app listening at http://localhost:${port}`);
 });
