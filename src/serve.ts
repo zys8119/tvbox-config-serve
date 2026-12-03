@@ -216,7 +216,6 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
             .join("#"),
         )
         .join("$$$");
-      // console.log(playUrl, configData.official_routes);
       return res.json({
         code: 1,
         msg: "ok",
@@ -257,6 +256,7 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
       },
     });
     const date = String(detail.release_date ?? detail.first_air_date ?? "");
+    const year = date.slice(0, 4);
     const poster = detail.poster_path ?? detail.backdrop_path ?? "";
     const genres = (detail.genres ?? []).map((g: any) => g.name).join(",");
     const areas = [
@@ -271,6 +271,101 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
       .filter((c: any) => c.job === "Director")
       .map((c: any) => c.name);
 
+    // TMDB 只有元数据，用标题去采集源搜索可播放资源
+    const title = String(detail.title ?? detail.name ?? "");
+    let playFrom = "";
+    let playUrl = "";
+    if (title) {
+      try {
+        const { data: searchData } = await axios.get(
+          `${SITE_BASE}/api/proxy.php`,
+          { params: { action: "search", wd: title, page: 1 } },
+        );
+        const normalized = (value: unknown) =>
+          String(value ?? "")
+            .replace(/[\s·:：\-—_()（）[\]【】]/g, "")
+            .toLowerCase();
+        const wanted = normalized(title);
+
+        const candidates = (searchData.results ?? [])
+          .filter((item: any) => item?.source && item?.id)
+          .map((item: any) => ({
+            item,
+            score:
+              (normalized(item.name) === wanted ? 100 : 0) +
+              (year && String(item.year) === year ? 10 : 0),
+          }))
+          .filter(({ item }) => {
+            const name = normalized(item.name);
+            return name === wanted || name.includes(wanted) || wanted.includes(name);
+          })
+          .sort((a, b) => b.score - a.score);
+
+        // 同一采集源只取一条最匹配的结果
+        const picked: any[] = [];
+        const seen = new Set<string>();
+        for (const { item } of candidates) {
+          if (seen.has(item.source)) continue;
+          seen.add(item.source);
+          picked.push(item);
+          if (picked.length >= 6) break;
+        }
+
+        const resolved = await Promise.all(
+          picked.map(async (item) => {
+            try {
+              const { data: detailData } = await axios.get(
+                `${SITE_BASE}/api/proxy.php`,
+                {
+                  params: {
+                    action: "detail",
+                    source: item.source,
+                    id: item.id,
+                  },
+                },
+              );
+              return {
+                item,
+                detail: lodash.get(detailData, "details[0]", {}),
+              };
+            } catch {
+              return null;
+            }
+          }),
+        );
+
+        const lines: { from: string; urls: string[] }[] = [];
+        for (const entry of resolved) {
+          if (!entry) continue;
+          const groups = (entry.detail.episodes ?? []).filter(
+            (group: any) => group?.episodes?.length,
+          );
+          for (const group of groups) {
+            const from = [
+              entry.item.source_name || entry.item.source,
+              group.group,
+            ]
+              .filter(Boolean)
+              .join("-");
+            const urls = group.episodes.map((ep: any) => {
+              const wrapped =
+                `http://127.0.0.1:${port}/lxtv/parse?source=` +
+                `${encodeURIComponent(entry.item.source)}&id=` +
+                `${encodeURIComponent(String(entry.item.id))}&url=` +
+                `${encodeURIComponent(String(ep.url ?? ""))}`;
+              return `${ep.name ?? ""}$${wrapped}`;
+            });
+            lines.push({ from, urls });
+          }
+        }
+
+        playFrom = lines.map((line) => line.from).join("$$$");
+        playUrl = lines.map((line) => line.urls.join("#")).join("$$$");
+      } catch {
+        // 搜索资源失败时仍返回 TMDB 元数据
+      }
+    }
+
     return res.json({
       code: 1,
       msg: "ok",
@@ -282,7 +377,7 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
           vod_remarks: detail.vote_average
             ? `评分 ${detail.vote_average}`
             : String(detail.status ?? ""),
-          vod_year: date.slice(0, 4),
+          vod_year: year,
           vod_area: areas.join(" / "),
           vod_lang: langs.join(" / "),
           vod_class: genres,
@@ -290,8 +385,8 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
           vod_actor: actors.join(","),
           vod_director: directors.join(","),
           vod_content: String(detail.overview ?? ""),
-          vod_play_from: "",
-          vod_play_url: "",
+          vod_play_from: playFrom,
+          vod_play_url: playUrl,
         },
       ],
     });
@@ -358,9 +453,7 @@ interface OfficialRoute {
 
 /** 创建播放会话，返回后续请求要用的 Cookie */
 async function createPlaybackCookie(): Promise<string> {
-  const { headers } = await axios.post(
-    `${SITE_BASE}/api/playback-session.php`,
-  );
+  const { headers } = await axios.post(`${SITE_BASE}/api/playback-session.php`);
   const cookies: string[] = headers["set-cookie"] ?? [];
   return cookies.map((item) => String(item).split(";")[0]).join("; ");
 }
