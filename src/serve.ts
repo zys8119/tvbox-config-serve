@@ -39,6 +39,27 @@ const { version } = res.data;
 const LX_PIC =
   "https://gips0.baidu.com/it/u=1690853528,2506870245&fm=3028&app=3028&f=JPEG&fmt=auto?w=1024&h=1024";
 
+/**
+ * 把原始剧集地址包装成本地解析地址。
+ * 路径带 .m3u8，TVBox 会判定为可直接播放的视频地址，从而用原生播放器播放，
+ * 而不是丢给 WebView 嗅探（WebView 嗅探本地接口会导致播放器无法唤起）。
+ * 内部地址里的点编码成 %2E，避免触发 TVBox 对 .html/.js 等地址的排除规则。
+ */
+function wrapPlayUrl(source: string, id: string, url: string): string {
+  // 点编码成 %2E，且把 http(s) 的首字母编码，避免出现 "=http" 被 TVBox 判定为非视频地址
+  const encoded = encodeURIComponent(url)
+    .replace(/\./g, "%2E")
+    .replace(
+      /^https?/,
+      (scheme) => `%${scheme.charCodeAt(0).toString(16)}${scheme.slice(1)}`,
+    );
+  // 参数名用 u 而不是 url，避免出现 "rl=" 被 TVBox 判定为非视频地址
+  return (
+    `http://127.0.0.1:${port}/lxtv/parse.m3u8?source=` +
+    `${encodeURIComponent(source)}&id=${encodeURIComponent(id)}&u=${encoded}`
+  );
+}
+
 interface LxVod {
   vod_id: string;
   vod_name: string;
@@ -203,16 +224,17 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
         .join("$$$");
 
       // 所有剧集都包装成本地解析地址，强制走 /lxtv/parse
-      const wrap = (url: string) =>
-        `http://127.0.0.1:${port}/lxtv/parse?source=${encodeURIComponent(
-          String(parsed.source),
-        )}&id=${encodeURIComponent(String(parsed.id))}&url=${encodeURIComponent(
-          url,
-        )}`;
       const playUrl = groups
         .map((group) =>
           group
-            .episodes!.map((ep) => `${ep.name ?? ""}$${wrap(ep.url ?? "")}`)
+            .episodes!.map(
+              (ep) =>
+                `${ep.name ?? ""}$${wrapPlayUrl(
+                  String(parsed.source),
+                  String(parsed.id),
+                  ep.url ?? "",
+                )}`,
+            )
             .join("#"),
         )
         .join("$$$");
@@ -366,12 +388,11 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
               .filter(Boolean)
               .join("-");
             const urls = group.episodes.map((ep: any) => {
-              const wrapped =
-                `http://127.0.0.1:${port}/lxtv/parse?source=` +
-                `${encodeURIComponent(entry.item.source)}&id=` +
-                `${encodeURIComponent(String(entry.item.id))}&url=` +
-                `${encodeURIComponent(String(ep.url ?? ""))}`;
-              return `${ep.name ?? ""}$${wrapped}`;
+              return `${ep.name ?? ""}$${wrapPlayUrl(
+                String(entry.item.source),
+                String(entry.item.id),
+                String(ep.url ?? ""),
+              )}`;
             });
             lines.push({ from, urls });
           }
@@ -466,9 +487,22 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
 
 const SITE_BASE = "https://tv.lxyy.club";
 
-/** 连续点击时只保留最后一次解析，避免多个播放器/音频同时被唤醒 */
-let parseSeq = 0;
-let parseAbort: AbortController | null = null;
+/** 连续点击不同剧集时取消上一次解析；同一剧集的多个请求不互相取消 */
+let parseState: { target: string; controller: AbortController } | null = null;
+
+/** 当前播放会话；新会话开始后，旧会话的清单/分片请求会被拒绝，保证只保留一套音画 */
+let playbackSession: { key: string; id: string } | null = null;
+let playbackIdSeed = 0;
+
+/** 同一剧集复用同一个会话，切换剧集才创建新会话 */
+function ensurePlaybackSession(key: string): string {
+  if (playbackSession && playbackSession.key === key) {
+    return playbackSession.id;
+  }
+  const id = String(++playbackIdSeed);
+  playbackSession = { key, id };
+  return id;
+}
 
 interface OfficialRoute {
   id: string;
@@ -560,10 +594,53 @@ async function resolvePlayUrl(
   return String(data.url);
 }
 
-/** 拉取 m3u8，把相对分片地址补成 CDN 绝对地址后直接返回 */
-async function sendRewrittenManifest(
+/** 媒体代理地址：清单和分片都通过本地会话代理，旧会话会失效 */
+function proxiedMediaUrl(sessionId: string, url: string): string {
+  return (
+    `http://127.0.0.1:${port}/lxtv/media?sid=` +
+    `${encodeURIComponent(sessionId)}&u=${encodeURIComponent(url)}`
+  );
+}
+
+/** 把 m3u8 里的清单/分片地址全部改写成本地会话代理地址 */
+function rewriteManifestForSession(
+  text: string,
+  manifestUrl: string,
+  sessionId: string,
+): string {
+  const base = new URL(manifestUrl);
+  const toProxy = (value: string) => {
+    let absolute = value;
+    try {
+      absolute = new URL(value, base).href;
+    } catch {
+      // 保持原值
+    }
+    return proxiedMediaUrl(sessionId, absolute);
+  };
+
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith("#")) {
+        // 重写 #EXT-X-KEY / #EXT-X-MAP / #EXT-X-MEDIA 等标签里的 URI="..."
+        return line.replace(/URI="([^"]+)"/g, (_, uri: string) => {
+          return `URI="${toProxy(uri)}"`;
+        });
+      }
+      // 重写分片或子清单地址
+      return toProxy(trimmed);
+    })
+    .join("\n");
+}
+
+/** 拉取 m3u8 并按当前播放会话改写后返回；新会话会让旧会话的分片请求失效 */
+async function sendSessionManifest(
   res: Response,
   manifestUrl: string,
+  sessionKey: string,
   signal?: AbortSignal,
 ): Promise<boolean> {
   try {
@@ -579,152 +656,210 @@ async function sendRewrittenManifest(
     const text = String(data ?? "");
     if (!text.startsWith("#EXTM3U")) return false;
 
-    const base = new URL(manifestUrl);
-    const absolute = (value: string) => {
-      try {
-        return new URL(value, base).href;
-      } catch {
-        return value;
-      }
-    };
-
-    const lines = text.split(/\r?\n/).map((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return line;
-      if (trimmed.startsWith("#")) {
-        // 重写 #EXT-X-KEY / #EXT-X-MAP / #EXT-X-MEDIA 等标签里的 URI="..."
-        return line.replace(/URI="([^"]+)"/g, (_, uri: string) => {
-          return `URI="${absolute(uri)}"`;
-        });
-      }
-      // 重写分片或子清单地址
-      return absolute(trimmed);
-    });
-
+    const sessionId = ensurePlaybackSession(sessionKey);
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.send(lines.join("\n"));
+    res.send(rewriteManifestForSession(text, manifestUrl, sessionId));
     return true;
   } catch {
     return false;
   }
 }
 
-app.get("/lxtv/parse", async (req: Request, res: Response) => {
-  // 连续点击时取消上一次解析，只让最后一次返回播放资源
-  const seq = ++parseSeq;
-  parseAbort?.abort();
-  const controller = new AbortController();
-  parseAbort = controller;
-  const signal = controller.signal;
-  const isLatest = () => seq === parseSeq && !signal.aborted;
-
-  // 兼容两种入参：
-  // 1. 详情包装地址：/lxtv/parse?source=&id=&url=
-  // 2. TVBox 拼接：/lxtv/parse?url=<包装地址>
-  let source = String(req.query.source ?? "");
-  let id = String(req.query.id ?? "");
-  let target = String(req.query.url ?? "");
-
-  const marker = "/lxtv/parse?url=";
-  const pos = req.originalUrl.indexOf(marker);
-  if (pos >= 0) {
-    try {
-      const wrapper = new URL(req.originalUrl.slice(pos + marker.length));
-      if (wrapper.pathname === "/lxtv/parse") {
-        source = wrapper.searchParams.get("source") ?? "";
-        id = wrapper.searchParams.get("id") ?? "";
-        target = wrapper.searchParams.get("url") ?? "";
-      } else {
-        target = wrapper.href;
-      }
-    } catch {
-      // 解析失败时沿用上面的 query 参数
-    }
+/** 本地媒体代理：只服务当前播放会话，支持 Range 拖动 */
+app.get("/lxtv/media", async (req: Request, res: Response) => {
+  const sid = String(req.query.sid ?? "");
+  const target = String(req.query.u ?? "");
+  if (!playbackSession || sid !== playbackSession.id) {
+    return res.status(403).end();
   }
-
   if (!target) {
-    return res.status(400).send("缺少播放地址");
-  }
-  if (!isLatest()) {
-    return res.status(204).end();
-  }
-
-  // 直链：m3u8 返回重写后的清单，其它格式直接跳转
-  if (/\.(m3u8|mp4|flv|avi|mkv|rm|wmv|mpg)(\?.*)?$/i.test(target)) {
-    if (
-      /\.m3u8(\?|$)/i.test(target) &&
-      (await sendRewrittenManifest(res, target, signal))
-    ) {
-      return;
-    }
-    if (!isLatest()) return res.status(204).end();
-    return res.redirect(target);
-  }
-  if (!source || !id) {
-    if (!isLatest()) return res.status(204).end();
-    return res.redirect(target);
+    return res.status(400).end();
   }
 
   try {
-    // 1. 建会话，拿 Cookie
-    const cookie = await createPlaybackCookie(signal);
-    if (!cookie) throw new Error("获取播放会话失败");
+    const range = req.headers.range;
+    const upstream = await axios.get(target, {
+      responseType: "stream",
+      timeout: 20000,
+      decompress: false,
+      validateStatus: () => true,
+      headers: {
+        "User-Agent": "okhttp/3.12.1",
+        ...(range ? { Range: range } : {}),
+      },
+    });
 
-    // 2. 拉详情，找到当前剧集的 playback_grant
-    const detail: any = await fetchSourceDetail(source, id, cookie, signal);
-    const episodes = (detail.episodes ?? []).flatMap(
-      (group: any) => group.episodes ?? [],
-    );
-    const grant =
-      episodes.find((item: any) => item.url === target)?.playback_grant ?? "";
-    if (!grant) throw new Error("未找到该剧集的播放授权");
-
-    // 3. 依次尝试 JSON 解析线路，拿到真实 m3u8
-    const routes = await fetchJsonRoutes(signal);
-    let lastError = "解析播放地址失败";
-    for (const route of routes) {
-      try {
-        const authorization = await fetchAuthorization(
-          route.id,
-          target,
-          source,
-          grant,
-          cookie,
-          signal,
-        );
-        const playUrl = await resolvePlayUrl(
-          route.id,
-          target,
-          source,
-          authorization,
-          cookie,
-          signal,
-        );
-        if (!isLatest()) {
-          return res.status(204).end();
-        }
-        // m3u8 直接返回重写后的清单，避免播放器对 302 相对分片的处理差异
-        if (
-          /\.m3u8(\?|$)/i.test(playUrl) &&
-          (await sendRewrittenManifest(res, playUrl, signal))
-        ) {
-          return;
-        }
-        if (!isLatest()) return res.status(204).end();
-        return res.redirect(playUrl);
-      } catch (error) {
-        if (!isLatest()) return res.status(204).end();
-        lastError = (error as Error).message;
+    const type = String(upstream.headers["content-type"] ?? "");
+    if (/mpegurl/i.test(type) || /\.m3u8(\?|$)/i.test(target)) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of upstream.data) {
+        chunks.push(Buffer.from(chunk));
+      }
+      const text = Buffer.concat(chunks).toString("utf8");
+      if (text.startsWith("#EXTM3U")) {
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+        res.setHeader("Cache-Control", "no-cache");
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        return res.send(rewriteManifestForSession(text, target, sid));
       }
     }
-    return res.status(502).send(lastError);
-  } catch (error) {
-    if (!isLatest()) return res.status(204).end();
-    return res.status(502).send((error as Error).message);
+
+    res.status(upstream.status);
+    for (const key of [
+      "content-type",
+      "content-length",
+      "content-range",
+      "accept-ranges",
+      "last-modified",
+      "etag",
+    ]) {
+      const value = upstream.headers[key];
+      if (value) res.setHeader(key, String(value));
+    }
+    upstream.data.pipe(res);
+  } catch {
+    res.status(502).end();
   }
 });
+
+app.get(
+  ["/lxtv/parse", "/lxtv/parse.m3u8"],
+  async (req: Request, res: Response) => {
+    // 兼容两种入参：
+    // 1. 详情包装地址：/lxtv/parse.m3u8?source=&id=&url=
+    // 2. TVBox 拼接：/lxtv/parse?url=<包装地址>
+    let source = String(req.query.source ?? "");
+    let id = String(req.query.id ?? "");
+    let target = String(req.query.u ?? req.query.url ?? "");
+
+    const marker = ["/lxtv/parse.m3u8?url=", "/lxtv/parse?url="].find((item) =>
+      req.originalUrl.includes(item),
+    );
+    const pos = marker ? req.originalUrl.indexOf(marker) : -1;
+    if (marker && pos >= 0) {
+      try {
+        const wrapper = new URL(req.originalUrl.slice(pos + marker.length));
+        if (
+          wrapper.pathname === "/lxtv/parse" ||
+          wrapper.pathname === "/lxtv/parse.m3u8"
+        ) {
+          source = wrapper.searchParams.get("source") ?? "";
+          id = wrapper.searchParams.get("id") ?? "";
+          target =
+            wrapper.searchParams.get("u") ??
+            wrapper.searchParams.get("url") ??
+            "";
+        } else {
+          target = wrapper.href;
+        }
+      } catch {
+        // 解析失败时沿用上面的 query 参数
+      }
+    }
+
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const targetKey = `${source}|${id}|${target}`;
+    const isLatest = () => !signal.aborted && parseState?.target === targetKey;
+
+    if (!target) {
+      return res.status(400).send("缺少播放地址");
+    }
+
+    // 播放器探测请求，直接返回清单类型，避免重复走解析
+    if (req.method === "HEAD") {
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      return res.status(200).end();
+    }
+
+    // 只有切到别的剧集时才取消上一集；同一集的重复请求（WebView + 播放器）不要互相取消，
+    // 否则播放器那次请求可能被后到的 WebView 请求打断，表现为播放器无法唤起。
+    if (parseState && parseState.target !== targetKey) {
+      parseState.controller.abort();
+    }
+    parseState = { target: targetKey, controller };
+
+    if (!isLatest()) {
+      return res.status(204).end();
+    }
+
+    // 直链：m3u8 返回重写后的清单，其它格式直接跳转
+    if (/\.(m3u8|mp4|flv|avi|mkv|rm|wmv|mpg)(\?.*)?$/i.test(target)) {
+      if (
+        /\.m3u8(\?|$)/i.test(target) &&
+        (await sendSessionManifest(res, target, targetKey, signal))
+      ) {
+        return;
+      }
+      if (!isLatest()) return res.status(204).end();
+      return res.redirect(target);
+    }
+    if (!source || !id) {
+      if (!isLatest()) return res.status(204).end();
+      return res.redirect(target);
+    }
+
+    try {
+      // 1. 建会话，拿 Cookie
+      const cookie = await createPlaybackCookie(signal);
+      if (!cookie) throw new Error("获取播放会话失败");
+
+      // 2. 拉详情，找到当前剧集的 playback_grant
+      const detail: any = await fetchSourceDetail(source, id, cookie, signal);
+      const episodes = (detail.episodes ?? []).flatMap(
+        (group: any) => group.episodes ?? [],
+      );
+      const grant =
+        episodes.find((item: any) => item.url === target)?.playback_grant ?? "";
+      if (!grant) throw new Error("未找到该剧集的播放授权");
+
+      // 3. 依次尝试 JSON 解析线路，拿到真实 m3u8
+      const routes = await fetchJsonRoutes(signal);
+      let lastError = "解析播放地址失败";
+      for (const route of routes) {
+        try {
+          const authorization = await fetchAuthorization(
+            route.id,
+            target,
+            source,
+            grant,
+            cookie,
+            signal,
+          );
+          const playUrl = await resolvePlayUrl(
+            route.id,
+            target,
+            source,
+            authorization,
+            cookie,
+            signal,
+          );
+          if (!isLatest()) {
+            return res.status(204).end();
+          }
+          // m3u8 直接返回重写后的清单，避免播放器对 302 相对分片的处理差异
+          if (
+            /\.m3u8(\?|$)/i.test(playUrl) &&
+            (await sendSessionManifest(res, playUrl, targetKey, signal))
+          ) {
+            return;
+          }
+          if (!isLatest()) return res.status(204).end();
+          return res.redirect(playUrl);
+        } catch (error) {
+          if (!isLatest()) return res.status(204).end();
+          lastError = (error as Error).message;
+        }
+      }
+      return res.status(502).send(lastError);
+    } catch (error) {
+      if (!isLatest()) return res.status(204).end();
+      return res.status(502).send((error as Error).message);
+    }
+  },
+);
 
 app.listen(port, () => {
   console.log(`Example app listening at http://localhost:${port}`);
