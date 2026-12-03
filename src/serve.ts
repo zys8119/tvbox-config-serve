@@ -132,7 +132,22 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
       posterItems.map((item) => [`${item.source}|${item.id}`, item.pic]),
     );
 
-    const list = results.map((item) => ({
+    // 按源分组：同一来源的结果排在一起，源顺序优先取配置里的 source_order
+    const { data: configData } = await axios.get(
+      "https://tv.lxyy.club/api/proxy.php",
+      { params: { action: "config" } },
+    );
+    const sourceOrder: string[] =
+      configData.source_order ?? Object.keys(configData.sources ?? {});
+    const grouped = lodash.groupBy(results, "source");
+    const orderedResults = [
+      ...sourceOrder.filter((source) => grouped[source]),
+      ...Object.keys(grouped).filter(
+        (source) => !sourceOrder.includes(source),
+      ),
+    ].flatMap((source) => grouped[source]);
+
+    const list = orderedResults.map((item) => ({
       vod_id: JSON.stringify({ source: item.source, id: item.id }),
       vod_name: String(item.name ?? ""),
       vod_pic:
@@ -176,8 +191,6 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
         cv: version,
       },
     });
-    console.log(config);
-    console.log(JSON.stringify(data, null, 2));
 
     const detail = data as any;
     const date = String(detail.release_date ?? detail.first_air_date ?? "");
