@@ -125,7 +125,6 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
           items: JSON.stringify(
             results
               .filter((row) => row && row.source && row.id && !row.pic)
-              .slice(0, 40)
               .map((row) => ({ source: row.source, id: row.id })),
           ),
         },
@@ -167,45 +166,76 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
   }
   // 详情：ac=detail&ids=<vod_id>
   if (ids && ac === "detail") {
-    const { mediaType, tmdbId, source, id } = JSON.parse(ids as string);
+    const parsed = JSON.parse(ids as string);
 
-    const { data: config } = await axios({
-      url: `https://tv.lxyy.club/api/proxy.php`,
+    // 采集源详情：ids = { source, id }
+    if (parsed.source && parsed.id) {
+      const { data } = await axios.get("https://tv.lxyy.club/api/proxy.php", {
+        params: {
+          action: "detail",
+          source: parsed.source,
+          id: parsed.id,
+        },
+      });
+      const detail: any = lodash.get(data, "details[0]", {});
+      const groups: {
+        group?: string;
+        episodes?: { name?: string; url?: string }[];
+      }[] = (detail.episodes ?? []).filter(
+        (group: any) => group?.episodes?.length,
+      );
+
+      // 每个 episodes 分组就是一条播放线路
+      const playFrom = groups
+        .map((group) => group.group || detail.source_name || detail.source)
+        .join("$$$");
+      const playUrl = groups
+        .map((group) =>
+          group
+            .episodes!.map((ep) => `${ep.name ?? ""}$${ep.url ?? ""}`)
+            .join("#"),
+        )
+        .join("$$$");
+
+      return res.json({
+        code: 1,
+        msg: "ok",
+        list: [
+          {
+            vod_id: String(ids),
+            vod_name: detail.name ?? "",
+            vod_pic: detail.pic || LX_PIC,
+            vod_remarks: detail.remarks ?? "",
+            vod_year: String(detail.year ?? ""),
+            vod_area: detail.area ?? "",
+            vod_lang: detail.lang ?? "",
+            vod_class: detail.type ?? "",
+            vod_tag: detail.type ?? "",
+            vod_actor: detail.actor ?? "",
+            vod_director: detail.director ?? "",
+            vod_content: detail.content ?? "",
+            vod_play_from: playFrom,
+            vod_play_url: playUrl,
+          },
+        ],
+      });
+    }
+
+    // TMDB 详情：ids = { mediaType, tmdbId, ... }
+    const { mediaType, tmdbId } = parsed;
+    const { data: detail } = await axios({
+      url: `https://tv.lxyy.club/api/tmdb.php`,
       method: "get",
       params: {
-        action: `config`,
+        path: `/${mediaType}/${tmdbId}`,
+        api_key: "server-configured",
+        language: "zh-CN",
+        append_to_response:
+          mediaType === "tv" ? "credits,images,season/1" : "credits,images",
+        include_image_language: "zh,null,en",
         cv: version,
       },
     });
-    let detail = {} as any;
-    if (source && id) {
-      detail = await axios({
-        url: `https://tv.lxyy.club/api/proxy.php`,
-        method: "get",
-        params: {
-          action: `detail`,
-          source,
-          id,
-        },
-      }).then((res) => {
-        return lodash.get(res.data, "details[0]", {});
-      });
-    } else {
-      detail = await axios({
-        url: `https://tv.lxyy.club/api/tmdb.php`,
-        method: "get",
-        params: {
-          path: `/${mediaType}/${tmdbId}`,
-          api_key: "server-configured",
-          language: "zh-CN",
-          append_to_response:
-            mediaType === "tv" ? "credits,images,season/1" : "credits,images",
-          include_image_language: "zh,null,en",
-          cv: version,
-        },
-      }).then((res) => res.data);
-    }
-    console.log(detail);
     const date = String(detail.release_date ?? detail.first_air_date ?? "");
     const poster = detail.poster_path ?? detail.backdrop_path ?? "";
     const genres = (detail.genres ?? []).map((g: any) => g.name).join(",");
