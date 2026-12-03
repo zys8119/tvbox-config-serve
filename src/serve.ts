@@ -4,6 +4,7 @@ import express, { Request, Response, NextFunction } from "express";
 import fs from "fs-extra";
 import chalk from "chalk";
 import lodash from "lodash";
+import * as vm from "node:vm";
 
 await Promise.resolve();
 const app = express();
@@ -21,40 +22,8 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 app.get("/", (req: Request, res: Response) => {
   return res.json(fs.readJsonSync(import.meta.dirname + "/tvbox.json"));
 });
-
-// 子分类筛选项：key 会出现在分类请求返回的 filters 中，客户端选择后通过 f 参数回传
-const lxtvFilters = [
-  {
-    key: "class",
-    name: "剧情",
-    value: [
-      { n: "全部", v: "" },
-      { n: "动作", v: "动作" },
-      { n: "喜剧", v: "喜剧" },
-      { n: "爱情", v: "爱情" },
-    ],
-  },
-  {
-    key: "area",
-    name: "地区",
-    value: [
-      { n: "全部", v: "" },
-      { n: "大陆", v: "大陆" },
-      { n: "美国", v: "美国" },
-      { n: "韩国", v: "韩国" },
-    ],
-  },
-  {
-    key: "year",
-    name: "年份",
-    value: [
-      { n: "全部", v: "" },
-      { n: "2026", v: "2026" },
-      { n: "2025", v: "2025" },
-      { n: "2024", v: "2024" },
-    ],
-  },
-];
+const res = await axios.get("https://tv.lxyy.club/api/public-cache.php");
+const { version } = res.data;
 
 const LX_PIC =
   "https://gips0.baidu.com/it/u=1690853528,2506870245&fm=3028&app=3028&f=JPEG&fmt=auto?w=1024&h=1024";
@@ -73,82 +42,6 @@ interface LxVod {
   vod_play_from: string;
   vod_play_url: string;
 }
-
-const lxtvVideos: LxVod[] = [
-  {
-    vod_id: "1",
-    vod_name: "示例动作电影",
-    vod_pic: LX_PIC,
-    vod_remarks: "更新至HD",
-    type_id: "1",
-    class: "动作",
-    area: "大陆",
-    year: "2026",
-    vod_play_from: "默认线路",
-    vod_play_url: "正片$https://example.com/movie/1.m3u8",
-  },
-  {
-    vod_id: "2",
-    vod_name: "示例喜剧电影",
-    vod_pic: LX_PIC,
-    vod_remarks: "HD国语",
-    type_id: "1",
-    class: "喜剧",
-    area: "美国",
-    year: "2025",
-    vod_play_from: "默认线路",
-    vod_play_url: "正片$https://example.com/movie/2.m3u8",
-  },
-  {
-    vod_id: "3",
-    vod_name: "示例爱情电视剧",
-    vod_pic: LX_PIC,
-    vod_remarks: "更新至08集",
-    type_id: "2",
-    class: "爱情",
-    area: "韩国",
-    year: "2026",
-    vod_play_from: "默认线路",
-    vod_play_url:
-      "第1集$https://example.com/tv/3-1.m3u8#第2集$https://example.com/tv/3-2.m3u8",
-  },
-  {
-    vod_id: "4",
-    vod_name: "示例动作电视剧",
-    vod_pic: LX_PIC,
-    vod_remarks: "全24集",
-    type_id: "2",
-    class: "动作",
-    area: "大陆",
-    year: "2024",
-    vod_play_from: "默认线路",
-    vod_play_url: "第1集$https://example.com/tv/4-1.m3u8",
-  },
-  {
-    vod_id: "5",
-    vod_name: "示例综艺",
-    vod_pic: LX_PIC,
-    vod_remarks: "更新至第3期",
-    type_id: "3",
-    class: "喜剧",
-    area: "大陆",
-    year: "2026",
-    vod_play_from: "默认线路",
-    vod_play_url: "第1期$https://example.com/show/5-1.m3u8",
-  },
-  {
-    vod_id: "6",
-    vod_name: "示例动漫",
-    vod_pic: LX_PIC,
-    vod_remarks: "更新至12话",
-    type_id: "4",
-    class: "动作",
-    area: "韩国",
-    year: "2025",
-    vod_play_from: "默认线路",
-    vod_play_url: "第1话$https://example.com/anime/6-1.m3u8",
-  },
-];
 
 /** 使用 cheerio 解析首页 HTML，从侧边栏分类按钮中提取影视分类 */
 function parseLxtvClasses(
@@ -177,6 +70,36 @@ function parseLxtvClasses(
     );
   });
   return classes;
+}
+
+interface CatalogList {
+  id: string;
+  group: string;
+  tabTitle: string;
+  title: string;
+  hint: string;
+  mediaType: string;
+  endpoint: string;
+  params: Record<string, string>;
+  countries: string[] | null;
+}
+
+/** 在 vm 沙箱中执行 catalog-categories.js，取出 window.CESHI_CATALOG_LISTS */
+function parseCatalogLists(js: string): CatalogList[] {
+  const sandbox: { window: Record<string, unknown> } = { window: {} };
+  vm.runInNewContext(js, sandbox, { timeout: 1000 });
+  return (sandbox.window.CESHI_CATALOG_LISTS ?? []) as CatalogList[];
+}
+
+/** 按分类分组，把 CESHI_CATALOG_LISTS 转成 TVBox 子分类筛选项 */
+function buildCatalogFilters(
+  group: string,
+  catalogLists: CatalogList[],
+): { key: string; name: string; value: { n: string; v: string }[] }[] {
+  const value = catalogLists
+    .filter((item) => item.group === group)
+    .map((item) => ({ n: item.tabTitle, v: item.id }));
+  return value.length ? [{ key: "catalog", name: "分类", value }] : [];
 }
 
 app.get("/lxtv/api", async (req: Request, res: Response) => {
@@ -210,50 +133,39 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
   // 首页：解析 HTML 得到分类，并返回每个分类下的子分类筛选项
   if (!t) {
     const { data } = await axios.get("https://tv.lxyy.club/");
+    const { data: jsData } = await axios.get(
+      "https://tv.lxyy.club/js/catalog-categories.js",
+    );
+    const catalogLists = parseCatalogLists(String(jsData));
     const lxtvClasses = parseLxtvClasses(String(data));
     return res.json({
       code: 1,
       msg: "ok",
       class: lxtvClasses,
       filters: Object.fromEntries(
-        lxtvClasses.map((c) => [c.type_id, lxtvFilters]),
+        lxtvClasses.map((c) => [
+          c.type_id,
+          buildCatalogFilters(c.type_id, catalogLists),
+        ]),
       ),
       list: [],
     });
   }
 
-  // 分类影片：t=分类id，f=子分类筛选（JSON），pg=页码
-  let selected: Record<string, string> = {};
-  try {
-    selected = f ? JSON.parse(String(f)) : {};
-  } catch {
-    selected = {};
-  }
-
   const page = Number(pg) || 1;
   const limit = 10;
-  const filtered = lxtvVideos
-    .filter((v) => v.type_id === String(t))
-    .filter((v) =>
-      Object.entries(selected).every(
-        ([key, value]) => !value || v[key as keyof LxVod] === value,
-      ),
-    );
-  const list = filtered.slice((page - 1) * limit, page * limit).map((v) => ({
-    vod_id: v.vod_id,
-    vod_name: v.vod_name,
-    vod_pic: v.vod_pic,
-    vod_remarks: v.vod_remarks,
-  }));
-
+  const { data } = await axios.get(
+    `https://tv.lxyy.club/api/ranking.php?ca=${version}`,
+  );
+  console.log(data.items);
   return res.json({
     code: 1,
     msg: "ok",
     page,
-    pagecount: Math.max(1, Math.ceil(filtered.length / limit)),
+    pagecount: 0,
     limit,
-    total: filtered.length,
-    list,
+    total: data.items.length,
+    list: data.items,
   });
 });
 
