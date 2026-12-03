@@ -103,28 +103,119 @@ function buildCatalogFilters(
 }
 
 app.get("/lxtv/api", async (req: Request, res: Response) => {
-  const { t, pg, f, ids } = req.query;
+  const { t, pg, f, ids, ac, wd } = req.query;
+  // 搜索
+  if (wd) {
+    const page = Number(pg) || 1;
+    const { data: searchData } = await axios.get(
+      "https://tv.lxyy.club/api/proxy.php",
+      {
+        params: { action: "search", wd: String(wd), page },
+      },
+    );
+    const results: any[] = searchData.results ?? [];
 
+    // 搜索结果通常没有封面，再批量取一次海报
+    const { data: posterData } = await axios.get(
+      "https://tv.lxyy.club/api/proxy.php",
+      {
+        params: {
+          action: "posters",
+          items: JSON.stringify(
+            results.map((item) => ({ source: item.source, id: item.id })),
+          ),
+        },
+      },
+    );
+    const posterItems: any[] = posterData.items ?? posterData.results ?? [];
+    const pics = new Map<string, string>(
+      posterItems.map((item) => [`${item.source}|${item.id}`, item.pic]),
+    );
+
+    const list = results.map((item) => ({
+      vod_id: JSON.stringify({ source: item.source, id: item.id }),
+      vod_name: String(item.name ?? ""),
+      vod_pic:
+        pics.get(`${item.source}|${item.id}`) || item.pic || LX_PIC,
+      vod_remarks: [item.source_name, item.remarks]
+        .filter(Boolean)
+        .join(" · "),
+    }));
+
+    return res.json({
+      code: 1,
+      msg: "ok",
+      page,
+      pagecount: 1,
+      limit: list.length || 20,
+      total: Number(searchData.total) || list.length,
+      list,
+    });
+  }
   // 详情：ac=detail&ids=<vod_id>
-  if (ids) {
-    const vod = lxtvVideos.find((v) => v.vod_id === String(ids));
-    if (!vod) {
-      return res.json({ code: 0, msg: "not found", list: [] });
-    }
+  if (ids && ac === "detail") {
+    const { mediaType, tmdbId } = JSON.parse(ids as string);
+    const { data } = await axios({
+      url: `https://tv.lxyy.club/api/tmdb.php`,
+      method: "get",
+      params: {
+        path: `/${mediaType}/${tmdbId}`,
+        api_key: "server-configured",
+        language: "zh-CN",
+        append_to_response:
+          mediaType === "tv" ? "credits,images,season/1" : "credits,images",
+        include_image_language: "zh,null,en",
+        cv: version,
+      },
+    });
+    const { data: config } = await axios({
+      url: `https://tv.lxyy.club/api/proxy.php`,
+      method: "get",
+      params: {
+        action: `config`,
+        cv: version,
+      },
+    });
+    console.log(config);
+    console.log(JSON.stringify(data, null, 2));
+
+    const detail = data as any;
+    const date = String(detail.release_date ?? detail.first_air_date ?? "");
+    const poster = detail.poster_path ?? detail.backdrop_path ?? "";
+    const genres = (detail.genres ?? []).map((g: any) => g.name).join(",");
+    const areas = [
+      ...(detail.production_countries ?? []).map((c: any) => c.name),
+      ...(detail.origin_country ?? []),
+    ];
+    const langs = (detail.spoken_languages ?? []).map((l: any) => l.name);
+    const actors = (detail.credits?.cast ?? [])
+      .slice(0, 12)
+      .map((c: any) => c.name);
+    const directors = (detail.credits?.crew ?? [])
+      .filter((c: any) => c.job === "Director")
+      .map((c: any) => c.name);
+
     return res.json({
       code: 1,
       msg: "ok",
       list: [
         {
-          vod_id: vod.vod_id,
-          vod_name: vod.vod_name,
-          vod_pic: vod.vod_pic,
-          vod_remarks: vod.vod_remarks,
-          vod_year: vod.year,
-          vod_area: vod.area,
-          vod_class: vod.class,
-          vod_play_from: vod.vod_play_from,
-          vod_play_url: vod.vod_play_url,
+          vod_id: String(ids),
+          vod_name: detail.title ?? detail.name ?? "",
+          vod_pic: poster ? `https://image.tmdb.org/t/p/w500${poster}` : LX_PIC,
+          vod_remarks: detail.vote_average
+            ? `评分 ${detail.vote_average}`
+            : String(detail.status ?? ""),
+          vod_year: date.slice(0, 4),
+          vod_area: areas.join(" / "),
+          vod_lang: langs.join(" / "),
+          vod_class: genres,
+          vod_tag: genres,
+          vod_actor: actors.join(","),
+          vod_director: directors.join(","),
+          vod_content: String(detail.overview ?? ""),
+          vod_play_from: "",
+          vod_play_url: "",
         },
       ],
     });
@@ -160,14 +251,13 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
 
   // 榜单数据字段 -> TVBox 影片字段
   const all = (data.items ?? []).map((item: any) => ({
-    vod_id: String(item.tmdbId),
+    vod_id: String(JSON.stringify(item)),
     vod_name: String(item.title ?? ""),
     vod_pic: item.posterPath
       ? `https://image.tmdb.org/t/p/w500${item.posterPath}`
       : LX_PIC,
     vod_remarks: item.mediaType === "tv" ? "剧集" : "电影",
   }));
-
   const list = all.slice((page - 1) * limit, page * limit);
 
   return res.json({
