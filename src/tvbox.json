@@ -6,7 +6,8 @@
       "key": "lxtv",
       "name": "落雪TV",
       "type": 1,
-      "api": "http://127.0.0.1:3333/lxtv/api"
+      "api": "http://127.0.0.1:3333/lxtv/api",
+      "playUrl": "http://127.0.0.1:3333/lxtv/parse?url="
     }
   ],
   "parses": [

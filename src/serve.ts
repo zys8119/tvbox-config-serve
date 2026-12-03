@@ -340,7 +340,9 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
 });
 
 app.get("/lxtv/parse", async (req: Request, res: Response) => {
-  console.log(3333);
+  return res.redirect(
+    "https://tv.lxyy.club/json-player.php?route=official_musbpyqz&url=https%3A%2F%2Fv.qq.com%2Fx%2Fcover%2Fmzc002004cljbwx%2Fd4100ddl7f3.html&source=qilin&grant=1796301971.cXE.e77a1cc7c754045776a477e7c67588d8927c1fb367dc32ce2eefd3ea4898a968",
+  );
 });
 
 app.listen(port, () => {
