@@ -75,9 +75,13 @@ function wrapPlayUrl(
       (scheme) => `%${scheme.charCodeAt(0).toString(16)}${scheme.slice(1)}`,
     );
   // 参数名用 u 而不是 url，避免出现 "rl=" 被 TVBox 判定为非视频地址
+  // 末尾再拼一个以 .m3u8 结尾的随机参数，确保整条地址以 .m3u8 结尾，
+  // 让 TVBox 稳定判定为原生视频地址（随机值避免被缓存/去重）。
+  const random = Math.random().toString(36).slice(2, 10);
   return (
     `${base}/lxtv/parse.m3u8?source=` +
-    `${encodeURIComponent(source)}&id=${encodeURIComponent(id)}&u=${encoded}`
+    `${encodeURIComponent(source)}&id=${encodeURIComponent(id)}&u=${encoded}` +
+    `&r=${random}.m3u8`
   );
 }
 
