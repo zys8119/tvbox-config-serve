@@ -19,18 +19,24 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   );
   next();
 });
-app.get("/", async (req: Request, res: Response) => {
-  const { data: configData } = await axios.get(
-    "https://tv.lxyy.club/api/proxy.php",
-    { params: { action: "config", cv: version } },
-  );
+app.get("/", (req: Request, res: Response) => {
   const json = fs.readJsonSync(import.meta.dirname + "/tvbox.json");
-  // json.parses = configData.official_routes.map((e: any) => ({
-  //   name: e.name,
-  //   type: 1,
-  //   url: e.api,
-  //   flag: ["qq"],
-  // }));
+  // 订阅里的 api/playUrl 若写死 127.0.0.1，真机访问会指向设备自身，
+  // 这里按请求 Host 重写成本机在局域网里的实际地址。
+  const base = requestBase(req);
+  const absolute = (value: unknown) =>
+    typeof value === "string"
+      ? value.replace(/^https?:\/\/[^/]+/, base)
+      : value;
+  json.sites = (json.sites ?? []).map((site: any) => ({
+    ...site,
+    api: absolute(site.api),
+    playUrl: absolute(site.playUrl),
+  }));
+  json.parses = (json.parses ?? []).map((parse: any) => ({
+    ...parse,
+    url: absolute(parse.url),
+  }));
   return res.json(json);
 });
 const res = await axios.get("https://tv.lxyy.club/api/public-cache.php");
@@ -40,12 +46,27 @@ const LX_PIC =
   "https://gips0.baidu.com/it/u=1690853528,2506870245&fm=3028&app=3028&f=JPEG&fmt=auto?w=1024&h=1024";
 
 /**
+ * 用请求本身的 Host 生成对外地址。
+ * 写死 127.0.0.1 时，电视盒子/手机等其它设备访问会指向自身导致播放失败；
+ * 按请求 Host 生成后，局域网 IP、localhost、端口映射都能正常回落。
+ */
+function requestBase(req: Request): string {
+  const host = req.get("host") || `127.0.0.1:${port}`;
+  return `http://${host}`;
+}
+
+/**
  * 把原始剧集地址包装成本地解析地址。
  * 路径带 .m3u8，TVBox 会判定为可直接播放的视频地址，从而用原生播放器播放，
  * 而不是丢给 WebView 嗅探（WebView 嗅探本地接口会导致播放器无法唤起）。
  * 内部地址里的点编码成 %2E，避免触发 TVBox 对 .html/.js 等地址的排除规则。
  */
-function wrapPlayUrl(source: string, id: string, url: string): string {
+function wrapPlayUrl(
+  base: string,
+  source: string,
+  id: string,
+  url: string,
+): string {
   // 点编码成 %2E，且把 http(s) 的首字母编码，避免出现 "=http" 被 TVBox 判定为非视频地址
   const encoded = encodeURIComponent(url)
     .replace(/\./g, "%2E")
@@ -55,9 +76,23 @@ function wrapPlayUrl(source: string, id: string, url: string): string {
     );
   // 参数名用 u 而不是 url，避免出现 "rl=" 被 TVBox 判定为非视频地址
   return (
-    `http://127.0.0.1:${port}/lxtv/parse.m3u8?source=` +
+    `${base}/lxtv/parse.m3u8?source=` +
     `${encodeURIComponent(source)}&id=${encodeURIComponent(id)}&u=${encoded}`
   );
+}
+
+/** 从 TVBox 传来的 f 参数里取出子分类 id（兼容 "catalog=xxx" 与直接传值两种形式） */
+function parseCatalogId(f: unknown): string {
+  const raw = String(f ?? "");
+  if (!raw) return "";
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    // 保持原值
+  }
+  const matched = /(?:^|&)catalog=([^&]+)/.exec(decoded);
+  return matched ? matched[1] : decoded;
 }
 
 interface LxVod {
@@ -230,6 +265,7 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
             .episodes!.map(
               (ep) =>
                 `${ep.name ?? ""}$${wrapPlayUrl(
+                  requestBase(req),
                   String(parsed.source),
                   String(parsed.id),
                   ep.url ?? "",
@@ -326,26 +362,26 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
               (normalized(item.name) === wanted ? 100 : 0) +
               (year && String(item.year) === year ? 10 : 0),
           }))
-          .filter(({ item }) => {
+          .filter(({ item }: { item: any }) => {
             const name = normalized(item.name);
             return (
               name === wanted || name.includes(wanted) || wanted.includes(name)
             );
           })
           .sort(
-            (a, b) =>
+            (a: any, b: any) =>
               sourceRank(a.item.source) - sourceRank(b.item.source) ||
               b.score - a.score,
           );
 
-        // 同一采集源只取一条最匹配的结果
+        // 同一采集源只取一条最匹配的结果，尽量覆盖全部采集源
         const picked: any[] = [];
         const seen = new Set<string>();
         for (const { item } of candidates) {
           if (seen.has(item.source)) continue;
           seen.add(item.source);
           picked.push(item);
-          if (picked.length >= 6) break;
+          if (picked.length >= 8) break;
         }
 
         const resolved = await Promise.all(
@@ -389,6 +425,7 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
               .join("-");
             const urls = group.episodes.map((ep: any) => {
               return `${ep.name ?? ""}$${wrapPlayUrl(
+                requestBase(req),
                 String(entry.item.source),
                 String(entry.item.id),
                 String(ep.url ?? ""),
@@ -458,14 +495,73 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
   }
 
   const page = Number(pg) || 1;
+
+  // 电影/剧集/动漫：子分类对应 TMDB discover，按选择的分组拉取真实片单
+  if (["movie", "series", "anime"].includes(String(t))) {
+    const { data: jsData } = await axios.get(
+      `${SITE_BASE}/js/catalog-categories.js`,
+    );
+    const catalogLists = parseCatalogLists(String(jsData));
+    const typeId = String(t);
+    const catalogId = parseCatalogId(f);
+    const catalog =
+      catalogLists.find((item) => item.id === catalogId) ??
+      catalogLists.find((item) => item.group === typeId);
+    if (catalog) {
+      const params: Record<string, unknown> = {
+        path: `/${catalog.endpoint}`,
+        api_key: "server-configured",
+        language: "zh-CN",
+        page,
+        cv: version,
+        ...catalog.params,
+      };
+      if (catalog.countries?.length) {
+        params.with_origin_country = catalog.countries.join("|");
+      }
+      const { data: discover } = await axios.get(`${SITE_BASE}/api/tmdb.php`, {
+        params,
+      });
+      const list = (discover.results ?? []).map((item: any) => ({
+        vod_id: JSON.stringify({
+          mediaType: catalog.mediaType,
+          tmdbId: String(item.id),
+        }),
+        vod_name: String(item.title ?? item.name ?? ""),
+        vod_pic: item.poster_path
+          ? `https://image.tmdb.org/t/p/w500${item.poster_path}`
+          : LX_PIC,
+        vod_remarks: [
+          String(item.release_date ?? item.first_air_date ?? "").slice(0, 4),
+          item.vote_average ? `评分 ${item.vote_average}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      }));
+      return res.json({
+        code: 1,
+        msg: "ok",
+        page,
+        pagecount: Math.min(Number(discover.total_pages) || 1, 500),
+        limit: list.length || 20,
+        total: Number(discover.total_results) || list.length,
+        list,
+      });
+    }
+  }
+
   const limit = 10;
+  // 推荐/片单：站点只有榜单聚合，直接用榜单兜底
   const { data } = await axios.get(
     `https://tv.lxyy.club/api/ranking.php?ca=${version}`,
   );
 
   // 榜单数据字段 -> TVBox 影片字段
   const all = (data.items ?? []).map((item: any) => ({
-    vod_id: String(JSON.stringify(item)),
+    vod_id: JSON.stringify({
+      mediaType: item.mediaType,
+      tmdbId: String(item.tmdbId),
+    }),
     vod_name: String(item.title ?? ""),
     vod_pic: item.posterPath
       ? `https://image.tmdb.org/t/p/w500${item.posterPath}`
@@ -594,9 +690,13 @@ async function findOfficialEpisode(
       "",
       signal,
     );
-    const officialGroups: any[] = (official.episodes ?? []).filter(
-      (group: any) => group?.episodes?.length,
-    );
+    const officialGroups: any[] = (official.episodes ?? [])
+      .filter((group: any) => group?.episodes?.length)
+      // qq 分组才走得到可用的 JSON 解析线路，优先匹配它
+      .sort(
+        (a: any, b: any) =>
+          (a.group === "qq" ? 0 : 1) - (b.group === "qq" ? 0 : 1),
+      );
 
     // 优先按剧集名匹配，其次按序号
     const wantedEpisode = normalizeName(episodeName);
@@ -680,9 +780,9 @@ async function resolvePlayUrl(
 }
 
 /** 媒体代理地址：清单和分片都通过本地会话代理，旧会话会失效 */
-function proxiedMediaUrl(sessionId: string, url: string): string {
+function proxiedMediaUrl(base: string, sessionId: string, url: string): string {
   return (
-    `http://127.0.0.1:${port}/lxtv/media?sid=` +
+    `${base}/lxtv/media?sid=` +
     `${encodeURIComponent(sessionId)}&u=${encodeURIComponent(url)}`
   );
 }
@@ -692,16 +792,17 @@ function rewriteManifestForSession(
   text: string,
   manifestUrl: string,
   sessionId: string,
+  base: string,
 ): string {
-  const base = new URL(manifestUrl);
+  const manifestBase = new URL(manifestUrl);
   const toProxy = (value: string) => {
     let absolute = value;
     try {
-      absolute = new URL(value, base).href;
+      absolute = new URL(value, manifestBase).href;
     } catch {
       // 保持原值
     }
-    return proxiedMediaUrl(sessionId, absolute);
+    return proxiedMediaUrl(base, sessionId, absolute);
   };
 
   return text
@@ -749,12 +850,13 @@ function sendManifestText(
   text: string,
   manifestUrl: string,
   sessionKey: string,
+  base: string,
 ): void {
   const sessionId = ensurePlaybackSession(sessionKey);
   res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
   res.setHeader("Cache-Control", "no-cache");
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.send(rewriteManifestForSession(text, manifestUrl, sessionId));
+  res.send(rewriteManifestForSession(text, manifestUrl, sessionId, base));
 }
 
 /** 拉取 m3u8 并按当前播放会话改写后返回；新会话会让旧会话的分片请求失效 */
@@ -762,12 +864,42 @@ async function sendSessionManifest(
   res: Response,
   manifestUrl: string,
   sessionKey: string,
+  base: string,
   signal?: AbortSignal,
 ): Promise<boolean> {
   const text = await fetchManifestText(manifestUrl, signal);
   if (!text) return false;
-  sendManifestText(res, text, manifestUrl, sessionKey);
+  sendManifestText(res, text, manifestUrl, sessionKey, base);
   return true;
+}
+
+/**
+ * 从 TS/裸流里判断视频编码。
+ * - 兼容 3 字节（00 00 01）与 4 字节（00 00 00 01）起始码；
+ * - TS 先去掉 188 字节包头再拼接，避免起始码跨包被漏检（如 ik 源）。
+ */
+function detectCodecFromBuffer(buf: Buffer): "H264" | "H265" | "unknown" {
+  let data = buf;
+  if (buf.length > 376 && buf[0] === 0x47 && buf[188] === 0x47) {
+    const payload = Buffer.allocUnsafe(buf.length);
+    let offset = 0;
+    for (let i = 0; i + 188 <= buf.length; i += 188) {
+      const packet = buf.subarray(i, i + 188);
+      if (packet[0] !== 0x47) continue;
+      const pid = ((packet[1] & 0x1f) << 8) | packet[2];
+      if (pid === 0x1fff) continue;
+      const afc = (packet[3] >> 4) & 0x3;
+      let start = 4;
+      if (afc & 0x2) start += 1 + packet[4];
+      if ((afc & 0x1) === 0 || start >= 188) continue;
+      offset += packet.copy(payload, offset, start);
+    }
+    data = payload.subarray(0, offset);
+  }
+  // 3 字节起始码 + NAL：H.265 VPS=0x40 0x01；H.264 SPS=0x67（4 字节起始码内含该子串）
+  if (data.includes(Buffer.from("0000014001", "hex"))) return "H265";
+  if (data.includes(Buffer.from("00000167", "hex"))) return "H264";
+  return "unknown";
 }
 
 /**
@@ -812,10 +944,7 @@ async function detectCodec(
       },
       validateStatus: () => true,
     });
-    const buf = Buffer.from(data);
-    if (buf.includes(Buffer.from("0000000167", "hex"))) return "H264";
-    if (buf.includes(Buffer.from("000000014001", "hex"))) return "H265";
-    return "unknown";
+    return detectCodecFromBuffer(Buffer.from(data));
   } catch {
     return "unknown";
   }
@@ -856,7 +985,9 @@ app.get("/lxtv/media", async (req: Request, res: Response) => {
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
         res.setHeader("Cache-Control", "no-cache");
         res.setHeader("Access-Control-Allow-Origin", "*");
-        return res.send(rewriteManifestForSession(text, target, sid));
+        return res.send(
+          rewriteManifestForSession(text, target, sid, requestBase(req)),
+        );
       }
     }
 
@@ -872,6 +1003,7 @@ app.get("/lxtv/media", async (req: Request, res: Response) => {
       const value = upstream.headers[key];
       if (value) res.setHeader(key, String(value));
     }
+    res.setHeader("Access-Control-Allow-Origin", "*");
     upstream.data.pipe(res);
   } catch {
     res.status(502).end();
@@ -915,8 +1047,6 @@ app.get(
 
     const controller = new AbortController();
     const signal = controller.signal;
-    const targetKey = `${source}|${id}|${target}`;
-    const isLatest = () => !signal.aborted && parseState?.target === targetKey;
 
     if (!target) {
       return res.status(400).send("缺少播放地址");
@@ -927,6 +1057,27 @@ app.get(
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
       return res.status(200).end();
     }
+
+    const base = requestBase(req);
+
+    // qq 官方地址只有 qilin 这个源能拿到 H.264 解析授权；
+    // 其它源（如官方源 fy）直接解析时 H.264 线路一律提示“缺少播放授权”，
+    // 最终只能落到 H.265，表现为只有声音没画面。这里统一映射到 qilin 的同一集。
+    if (
+      /^https?:\/\/[^/]*qq\.com\//i.test(target) &&
+      source &&
+      source !== "qilin"
+    ) {
+      const official = await findOfficialEpisode(source, id, target, signal);
+      if (official && official.source === "qilin") {
+        source = official.source;
+        id = official.id;
+        target = official.url;
+      }
+    }
+
+    const targetKey = `${source}|${id}|${target}`;
+    const isLatest = () => !signal.aborted && parseState?.target === targetKey;
 
     // 只有切到别的剧集时才取消上一集；同一集的重复请求（WebView + 播放器）不要互相取消，
     // 否则播放器那次请求可能被后到的 WebView 请求打断，表现为播放器无法唤起。
@@ -943,7 +1094,7 @@ app.get(
     if (/\.(m3u8|mp4|flv|avi|mkv|rm|wmv|mpg)(\?.*)?$/i.test(target)) {
       if (
         /\.m3u8(\?|$)/i.test(target) &&
-        (await sendSessionManifest(res, target, targetKey, signal))
+        (await sendSessionManifest(res, target, targetKey, base, signal))
       ) {
         return;
       }
@@ -953,9 +1104,16 @@ app.get(
       if (/\.m3u8(\?|$)/i.test(target) && source && id) {
         const official = await findOfficialEpisode(source, id, target, signal);
         if (!isLatest()) return res.status(204).end();
-        if (official) {
+        if (
+          official &&
+          !(
+            official.source === source &&
+            official.id === id &&
+            official.url === target
+          )
+        ) {
           return res.redirect(
-            wrapPlayUrl(official.source, official.id, official.url),
+            wrapPlayUrl(base, official.source, official.id, official.url),
           );
         }
       }
@@ -965,6 +1123,24 @@ app.get(
       if (!isLatest()) return res.status(204).end();
       return res.redirect(target);
     }
+
+    // 解析失败（线路不支持、授权缺失等）时，换成官方源同一集再解析
+    const tryOfficialFallback = async (): Promise<boolean> => {
+      const official = await findOfficialEpisode(source, id, target, signal);
+      if (!isLatest()) return false;
+      if (!official) return false;
+      if (
+        official.source === source &&
+        official.id === id &&
+        official.url === target
+      ) {
+        return false;
+      }
+      res.redirect(
+        wrapPlayUrl(base, official.source, official.id, official.url),
+      );
+      return true;
+    };
 
     try {
       // 1. 建会话，拿 Cookie
@@ -1036,7 +1212,7 @@ app.get(
           }
 
           preferredRouteId = route.id;
-          sendManifestText(res, text, playUrl, targetKey);
+          sendManifestText(res, text, playUrl, targetKey, base);
           return;
         } catch (error) {
           if (!isLatest()) return res.status(204).end();
@@ -1044,14 +1220,24 @@ app.get(
         }
       }
 
+      // 没有 H.264 线路时，优先尝试换官方源同一集（换源后可能就有 H.264）
+      if (await tryOfficialFallback()) return;
+
       // 所有线路都是 H.265，只能返回其中一个（设备支持 HEVC 时仍可播放）
       if (hevcCandidate) {
-        sendManifestText(res, hevcCandidate.text, hevcCandidate.url, targetKey);
+        sendManifestText(
+          res,
+          hevcCandidate.text,
+          hevcCandidate.url,
+          targetKey,
+          base,
+        );
         return;
       }
       return res.status(502).send(lastError);
     } catch (error) {
       if (!isLatest()) return res.status(204).end();
+      if (await tryOfficialFallback()) return;
       return res.status(502).send((error as Error).message);
     }
   },
