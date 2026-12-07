@@ -583,9 +583,6 @@ app.get("/lxtv/api", async (req: Request, res: Response) => {
 
 const SITE_BASE = "https://tv.lxyy.club";
 
-/** 连续点击不同剧集时取消上一次解析；同一剧集的多个请求不互相取消 */
-let parseState: { target: string; controller: AbortController } | null = null;
-
 /** 当前播放会话；新会话开始后，旧会话的清单/分片请求会被拒绝，保证只保留一套音画 */
 let playbackSession: { key: string; id: string } | null = null;
 let playbackIdSeed = 0;
@@ -779,6 +776,59 @@ async function resolvePlayUrl(
   return String(data.url);
 }
 
+interface RouteProbeResult {
+  route: OfficialRoute;
+  playUrl: string;
+  text: string | null;
+  codec: "H264" | "H265" | "unknown" | "direct";
+}
+
+/**
+ * 记录每条解析线路在某个站点下返回的编码。
+ * qq 的洛雪4K 线路固定是 H.265，缓存后可直接跳过，避免每集都重新探测。
+ */
+const routeCodecCache = new Map<
+  string,
+  { codec: "H264" | "H265"; at: number }
+>();
+const ROUTE_CODEC_TTL = 10 * 60 * 1000;
+
+/** 探测单条 JSON 解析线路，返回真实清单与视频编码 */
+async function probeRoute(
+  route: OfficialRoute,
+  target: string,
+  source: string,
+  grant: string,
+  cookie: string,
+  signal?: AbortSignal,
+  knownCodec?: "H264" | "H265",
+): Promise<RouteProbeResult> {
+  const authorization = await fetchAuthorization(
+    route.id,
+    target,
+    source,
+    grant,
+    cookie,
+    signal,
+  );
+  const playUrl = await resolvePlayUrl(
+    route.id,
+    target,
+    source,
+    authorization,
+    cookie,
+    signal,
+  );
+  if (!/\.m3u8(\?|$)/i.test(playUrl)) {
+    return { route, playUrl, text: null, codec: "direct" };
+  }
+  const text = await fetchManifestText(playUrl, signal);
+  if (!text) throw new Error("获取播放清单失败");
+  // 已知编码时跳过下载分片探测，直接按缓存返回，显著降低翻集延迟
+  const codec = knownCodec ?? (await detectCodec(playUrl, text, signal));
+  return { route, playUrl, text, codec };
+}
+
 /** 媒体代理地址：清单和分片都通过本地会话代理，旧会话会失效 */
 function proxiedMediaUrl(base: string, sessionId: string, url: string): string {
   return (
@@ -939,7 +989,8 @@ async function detectCodec(
       timeout: 15000,
       signal,
       headers: {
-        Range: "bytes=0-400000",
+        // 只需分片开头即可看到 SPS/VPS，读取过多会拖慢首帧
+        Range: "bytes=0-65535",
         "User-Agent": "okhttp/3.12.1",
       },
       validateStatus: () => true,
@@ -1010,6 +1061,172 @@ app.get("/lxtv/media", async (req: Request, res: Response) => {
   }
 });
 
+type JsonPlaybackOutcome =
+  | { kind: "manifest"; text: string; url: string }
+  | { kind: "redirect"; wrap: true; source: string; id: string; url: string }
+  | { kind: "redirect"; wrap: false; url: string };
+
+/** 同一集的并发请求复用同一次解析，避免 WebView + 播放器重复打站点触发限流 */
+const inflightParse = new Map<string, Promise<JsonPlaybackOutcome>>();
+
+/**
+ * 解析非直链地址（qq/官方平台页面等）：
+ * 1. 建会话拿 Cookie，再拉详情拿当前剧集的 playback_grant；
+ * 2. 顺序尝试 JSON 解析线路，优先已知能出 H.264 的线路；
+ * 3. 全部失败时换官方源同一集。
+ */
+async function resolveJsonPlayback(
+  source: string,
+  id: string,
+  target: string,
+): Promise<JsonPlaybackOutcome> {
+  const O = (
+    source: string,
+    id: string,
+    url: string,
+  ): JsonPlaybackOutcome => ({ kind: "redirect", wrap: true, source, id, url });
+
+  const officialFallback = async (): Promise<JsonPlaybackOutcome | null> => {
+    const official = await findOfficialEpisode(source, id, target);
+    if (!official) return null;
+    if (
+      official.source === source &&
+      official.id === id &&
+      official.url === target
+    ) {
+      return null;
+    }
+    return O(official.source, official.id, official.url);
+  };
+
+  // 1. 建会话，拿 Cookie
+  const cookie = await createPlaybackCookie();
+  if (!cookie) throw new Error("获取播放会话失败");
+
+  // 2. 拉详情，找到当前剧集的 playback_grant
+  const detail: any = await fetchSourceDetail(source, id, cookie);
+  const episodes = (detail.episodes ?? []).flatMap(
+    (group: any) => group.episodes ?? [],
+  );
+  const grant =
+    episodes.find((item: any) => item.url === target)?.playback_grant ?? "";
+  if (!grant) throw new Error("未找到该剧集的播放授权");
+
+  const host = (() => {
+    try {
+      return new URL(target).host;
+    } catch {
+      return "";
+    }
+  })();
+
+  // jimaoys 播放页站点无法用站内 JSON 线路解析，直接换官方源，避免无谓请求触发限流
+  if (/jimaoys/i.test(host)) {
+    const fallback = await officialFallback();
+    if (fallback) return fallback;
+    throw new Error("该线路暂不可用");
+  }
+
+  // 3. 顺序尝试解析线路，优先已知能出 H.264 的线路。
+  //    站点对解析有频率限制（短时间打太多会提示“解析请求较多”），
+  //    所以不能并行打满所有线路，正常一集只发 1 次解析请求。
+  const routes = await fetchJsonRoutes();
+  const cacheKeyOf = (route: OfficialRoute) => `${route.id}|${host}`;
+  const cachedCodec = (route: OfficialRoute) => {
+    const entry = routeCodecCache.get(cacheKeyOf(route));
+    return entry && Date.now() - entry.at < ROUTE_CODEC_TTL
+      ? entry.codec
+      : null;
+  };
+  // 实测 qq：蓝光/洛雪备用/789/麒麟 是 H.264，4K 线路（洛雪4K/无名4K）是 H.265
+  const H264_ROUTE_ORDER = [
+    "official_mx9d9te9",
+    "official_muh2fkp2",
+    "official_mwieue15",
+    "official_mv83mv2y",
+  ];
+  const H265_ROUTES = ["official_musbpyqz", "official_mx0bc9vn"];
+  const routeRank = (route: OfficialRoute) => {
+    const cached = cachedCodec(route);
+    if (cached === "H264") return -20;
+    if (cached === "H265") return 90;
+    if (route.id === preferredRouteId) return -10;
+    const h264Index = H264_ROUTE_ORDER.indexOf(route.id);
+    if (h264Index >= 0) return h264Index;
+    if (route.id === "official_musbpyqz") return 40;
+    if (route.id === "official_mx0bc9vn") return 50;
+    return 10;
+  };
+  routes.sort((a, b) => routeRank(a) - routeRank(b));
+
+  let lastError = "解析播放地址失败";
+  let hevcCandidate: RouteProbeResult | null = null;
+
+  for (const route of routes) {
+    const attempt = () =>
+      probeRoute(
+        route,
+        target,
+        source,
+        grant,
+        cookie,
+        undefined,
+        cachedCodec(route) ?? undefined,
+      );
+    try {
+      const result = await attempt();
+      if (result.codec === "direct") {
+        return { kind: "redirect", wrap: false, url: result.playUrl };
+      }
+      if (result.codec === "H265") {
+        routeCodecCache.set(cacheKeyOf(route), { codec: "H265", at: Date.now() });
+        if (!hevcCandidate) hevcCandidate = result;
+        continue;
+      }
+      // H.264（或加密/无法识别编码但可播放）直接返回
+      routeCodecCache.set(cacheKeyOf(route), { codec: "H264", at: Date.now() });
+      preferredRouteId = route.id;
+      return { kind: "manifest", text: result.text!, url: result.playUrl };
+    } catch (error) {
+      lastError = (error as Error).message;
+      // 命中站点频率限制时稍等后重试一次，避免直接失败
+      if (!H265_ROUTES.includes(route.id) && /解析请求较多/.test(lastError)) {
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        try {
+          const retry = await attempt();
+          if (retry.codec === "H264" || retry.codec === "unknown") {
+            routeCodecCache.set(cacheKeyOf(route), {
+              codec: "H264",
+              at: Date.now(),
+            });
+            preferredRouteId = route.id;
+            return { kind: "manifest", text: retry.text!, url: retry.playUrl };
+          }
+          if (retry.codec === "H265" && !hevcCandidate) {
+            hevcCandidate = retry;
+          }
+        } catch (retryError) {
+          lastError = (retryError as Error).message;
+        }
+      }
+    }
+  }
+
+  // 没有 H.264 线路时，优先尝试换官方源同一集（换源后可能就有 H.264）
+  const fallback = await officialFallback();
+  if (fallback) return fallback;
+
+  // 所有线路都是 H.265，只能返回其中一个（设备支持 HEVC 时仍可播放）
+  if (hevcCandidate) {
+    return {
+      kind: "manifest",
+      text: hevcCandidate.text!,
+      url: hevcCandidate.playUrl,
+    };
+  }
+  throw new Error(lastError);
+}
+
 app.get(
   ["/lxtv/parse", "/lxtv/parse.m3u8"],
   async (req: Request, res: Response) => {
@@ -1045,9 +1262,6 @@ app.get(
       }
     }
 
-    const controller = new AbortController();
-    const signal = controller.signal;
-
     if (!target) {
       return res.status(400).send("缺少播放地址");
     }
@@ -1068,7 +1282,7 @@ app.get(
       source &&
       source !== "qilin"
     ) {
-      const official = await findOfficialEpisode(source, id, target, signal);
+      const official = await findOfficialEpisode(source, id, target);
       if (official && official.source === "qilin") {
         source = official.source;
         id = official.id;
@@ -1077,33 +1291,18 @@ app.get(
     }
 
     const targetKey = `${source}|${id}|${target}`;
-    const isLatest = () => !signal.aborted && parseState?.target === targetKey;
-
-    // 只有切到别的剧集时才取消上一集；同一集的重复请求（WebView + 播放器）不要互相取消，
-    // 否则播放器那次请求可能被后到的 WebView 请求打断，表现为播放器无法唤起。
-    if (parseState && parseState.target !== targetKey) {
-      parseState.controller.abort();
-    }
-    parseState = { target: targetKey, controller };
-
-    if (!isLatest()) {
-      return res.status(204).end();
-    }
 
     // 直链：m3u8 返回重写后的清单，其它格式直接跳转
     if (/\.(m3u8|mp4|flv|avi|mkv|rm|wmv|mpg)(\?.*)?$/i.test(target)) {
       if (
         /\.m3u8(\?|$)/i.test(target) &&
-        (await sendSessionManifest(res, target, targetKey, base, signal))
+        (await sendSessionManifest(res, target, targetKey, base))
       ) {
         return;
       }
-      if (!isLatest()) return res.status(204).end();
-
       // 直链清单失效（例如自营源返回 403）时，换成官方源的同一集再解析
       if (/\.m3u8(\?|$)/i.test(target) && source && id) {
-        const official = await findOfficialEpisode(source, id, target, signal);
-        if (!isLatest()) return res.status(204).end();
+        const official = await findOfficialEpisode(source, id, target);
         if (
           official &&
           !(
@@ -1120,124 +1319,36 @@ app.get(
       return res.redirect(target);
     }
     if (!source || !id) {
-      if (!isLatest()) return res.status(204).end();
       return res.redirect(target);
     }
 
-    // 解析失败（线路不支持、授权缺失等）时，换成官方源同一集再解析
-    const tryOfficialFallback = async (): Promise<boolean> => {
-      const official = await findOfficialEpisode(source, id, target, signal);
-      if (!isLatest()) return false;
-      if (!official) return false;
-      if (
-        official.source === source &&
-        official.id === id &&
-        official.url === target
-      ) {
-        return false;
-      }
-      res.redirect(
-        wrapPlayUrl(base, official.source, official.id, official.url),
-      );
-      return true;
-    };
+    // 同一集的重复请求（WebView 预加载 + 播放器）复用同一次解析，避免重复打站点触发限流
+    let pending = inflightParse.get(targetKey);
+    if (!pending) {
+      const task = resolveJsonPlayback(source, id, target);
+      pending = task;
+      inflightParse.set(targetKey, task);
+      const cleanup = () => {
+        if (inflightParse.get(targetKey) === task) {
+          inflightParse.delete(targetKey);
+        }
+      };
+      task.then(cleanup, cleanup);
+    }
 
     try {
-      // 1. 建会话，拿 Cookie
-      const cookie = await createPlaybackCookie(signal);
-      if (!cookie) throw new Error("获取播放会话失败");
-
-      // 2. 拉详情，找到当前剧集的 playback_grant
-      const detail: any = await fetchSourceDetail(source, id, cookie, signal);
-      const episodes = (detail.episodes ?? []).flatMap(
-        (group: any) => group.episodes ?? [],
-      );
-      const grant =
-        episodes.find((item: any) => item.url === target)?.playback_grant ?? "";
-      if (!grant) throw new Error("未找到该剧集的播放授权");
-
-      // 3. 默认先走 official_musbpyqz（洛雪4K），失败或 H.265 时再用其它线路兜底
-      const DEFAULT_ROUTE_ID = "official_musbpyqz";
-      const routes = await fetchJsonRoutes(signal);
-      routes.sort((a, b) => {
-        const rank = (id: string) =>
-          id === DEFAULT_ROUTE_ID ? 0 : id === preferredRouteId ? 1 : 2;
-        return rank(a.id) - rank(b.id);
-      });
-
-      let lastError = "解析播放地址失败";
-      let hevcCandidate: { text: string; url: string } | null = null;
-
-      for (const route of routes) {
-        try {
-          const authorization = await fetchAuthorization(
-            route.id,
-            target,
-            source,
-            grant,
-            cookie,
-            signal,
-          );
-          const playUrl = await resolvePlayUrl(
-            route.id,
-            target,
-            source,
-            authorization,
-            cookie,
-            signal,
-          );
-          if (!isLatest()) {
-            return res.status(204).end();
-          }
-
-          if (!/\.m3u8(\?|$)/i.test(playUrl)) {
-            return res.redirect(playUrl);
-          }
-
-          const text = await fetchManifestText(playUrl, signal);
-          if (!text) {
-            lastError = "获取播放清单失败";
-            continue;
-          }
-
-          const codec = await detectCodec(playUrl, text, signal);
-          if (!isLatest()) return res.status(204).end();
-
-          // H.265 先记下，继续找支持 H.264 的线路
-          if (codec === "H265") {
-            if (!hevcCandidate) {
-              hevcCandidate = { text, url: playUrl };
-            }
-            continue;
-          }
-
-          preferredRouteId = route.id;
-          sendManifestText(res, text, playUrl, targetKey, base);
-          return;
-        } catch (error) {
-          if (!isLatest()) return res.status(204).end();
-          lastError = (error as Error).message;
-        }
-      }
-
-      // 没有 H.264 线路时，优先尝试换官方源同一集（换源后可能就有 H.264）
-      if (await tryOfficialFallback()) return;
-
-      // 所有线路都是 H.265，只能返回其中一个（设备支持 HEVC 时仍可播放）
-      if (hevcCandidate) {
-        sendManifestText(
-          res,
-          hevcCandidate.text,
-          hevcCandidate.url,
-          targetKey,
-          base,
-        );
+      const outcome = await pending;
+      if (outcome.kind === "manifest") {
+        sendManifestText(res, outcome.text, outcome.url, targetKey, base);
         return;
       }
-      return res.status(502).send(lastError);
+      if (outcome.wrap) {
+        return res.redirect(
+          wrapPlayUrl(base, outcome.source, outcome.id, outcome.url),
+        );
+      }
+      return res.redirect(outcome.url);
     } catch (error) {
-      if (!isLatest()) return res.status(204).end();
-      if (await tryOfficialFallback()) return;
       return res.status(502).send((error as Error).message);
     }
   },
