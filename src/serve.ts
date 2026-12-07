@@ -534,10 +534,92 @@ async function fetchSourceDetail(
 ) {
   const { data } = await axios.get(`${SITE_BASE}/api/proxy.php`, {
     params: { action: "detail", source, id },
-    headers: { Cookie: cookie },
+    headers: cookie ? { Cookie: cookie } : {},
     signal,
   });
   return lodash.get(data, "details[0]", {});
+}
+
+const normalizeName = (value: unknown) =>
+  String(value ?? "")
+    .replace(/\s+/g, "")
+    .toLowerCase();
+
+/**
+ * 直链失效时（部分采集源会返回 403），到官方源里找同一集的地址。
+ * 找到后可以复用官方 JSON 解析线路，避免订阅里直接播放失败。
+ */
+async function findOfficialEpisode(
+  source: string,
+  id: string,
+  targetUrl: string,
+  signal?: AbortSignal,
+): Promise<{ source: string; id: string; url: string } | null> {
+  try {
+    const detail: any = await fetchSourceDetail(source, id, "", signal);
+    const groups: any[] = (detail.episodes ?? []).filter(
+      (group: any) => group?.episodes?.length,
+    );
+
+    let index = -1;
+    let episodeName = "";
+    for (const group of groups) {
+      const foundIndex = group.episodes.findIndex(
+        (item: any) => item.url === targetUrl,
+      );
+      if (foundIndex >= 0) {
+        index = foundIndex;
+        episodeName = group.episodes[foundIndex].name ?? "";
+        break;
+      }
+    }
+
+    const title = String(detail.name ?? "");
+    if (!title) return null;
+
+    const { data } = await axios.get(`${SITE_BASE}/api/proxy.php`, {
+      params: { action: "search", wd: title, page: 1 },
+      signal,
+    });
+    const wanted = normalizeName(title);
+    const pick = (data.results ?? []).find(
+      (item: any) =>
+        item.source === "qilin" && normalizeName(item.name) === wanted,
+    );
+    if (!pick) return null;
+
+    const official: any = await fetchSourceDetail(
+      "qilin",
+      String(pick.id),
+      "",
+      signal,
+    );
+    const officialGroups: any[] = (official.episodes ?? []).filter(
+      (group: any) => group?.episodes?.length,
+    );
+
+    // 优先按剧集名匹配，其次按序号
+    const wantedEpisode = normalizeName(episodeName);
+    if (wantedEpisode) {
+      for (const group of officialGroups) {
+        const found = group.episodes.find(
+          (item: any) => normalizeName(item.name) === wantedEpisode,
+        );
+        if (found) {
+          return { source: "qilin", id: String(pick.id), url: found.url };
+        }
+      }
+    }
+    if (index >= 0) {
+      const flat = officialGroups.flatMap((group: any) => group.episodes ?? []);
+      if (flat[index]) {
+        return { source: "qilin", id: String(pick.id), url: flat[index].url };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /** 获取站点的 JSON 解析线路 */
@@ -866,6 +948,17 @@ app.get(
         return;
       }
       if (!isLatest()) return res.status(204).end();
+
+      // 直链清单失效（例如自营源返回 403）时，换成官方源的同一集再解析
+      if (/\.m3u8(\?|$)/i.test(target) && source && id) {
+        const official = await findOfficialEpisode(source, id, target, signal);
+        if (!isLatest()) return res.status(204).end();
+        if (official) {
+          return res.redirect(
+            wrapPlayUrl(official.source, official.id, official.url),
+          );
+        }
+      }
       return res.redirect(target);
     }
     if (!source || !id) {
@@ -887,14 +980,14 @@ app.get(
         episodes.find((item: any) => item.url === target)?.playback_grant ?? "";
       if (!grant) throw new Error("未找到该剧集的播放授权");
 
-      // 3. 依次尝试 JSON 解析线路，优先选 H.264 线路
-      //    H.265 在部分设备上只能出声、没有画面
+      // 3. 默认先走 official_musbpyqz（洛雪4K），失败或 H.265 时再用其它线路兜底
+      const DEFAULT_ROUTE_ID = "official_musbpyqz";
       const routes = await fetchJsonRoutes(signal);
-      if (preferredRouteId) {
-        routes.sort((a, b) =>
-          a.id === preferredRouteId ? -1 : b.id === preferredRouteId ? 1 : 0,
-        );
-      }
+      routes.sort((a, b) => {
+        const rank = (id: string) =>
+          id === DEFAULT_ROUTE_ID ? 0 : id === preferredRouteId ? 1 : 2;
+        return rank(a.id) - rank(b.id);
+      });
 
       let lastError = "解析播放地址失败";
       let hevcCandidate: { text: string; url: string } | null = null;
