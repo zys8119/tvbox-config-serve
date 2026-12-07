@@ -793,62 +793,6 @@ const routeCodecCache = new Map<
 >();
 const ROUTE_CODEC_TTL = 10 * 60 * 1000;
 
-interface InspectedManifest {
-  text: string;
-  url: string;
-  codec: "H264" | "H265" | "unknown";
-}
-
-/**
- * 检查清单编码：多码率 master 会逐个分支检测，优先返回非 H.265 的分支。
- * 这样无论播放器怎么自适应，都不会选到 H.265 分支导致只有声音没画面。
- */
-async function inspectManifest(
-  manifestUrl: string,
-  text: string,
-  signal?: AbortSignal,
-  depth = 0,
-): Promise<InspectedManifest> {
-  if (depth > 1) return { text, url: manifestUrl, codec: "unknown" };
-
-  // 收集 master 里的所有分支地址（#EXT-X-STREAM-INF 下一行）
-  const lines = text.split(/\r?\n/);
-  const variants: string[] = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    if (!lines[i].startsWith("#EXT-X-STREAM-INF")) continue;
-    const uri = lines
-      .slice(i + 1)
-      .find((line) => line.trim() && !line.startsWith("#"));
-    if (uri) variants.push(uri.trim());
-  }
-
-  if (variants.length) {
-    let hevc: InspectedManifest | null = null;
-    for (const variant of variants) {
-      let variantUrl: string;
-      try {
-        variantUrl = new URL(variant, manifestUrl).href;
-      } catch {
-        continue;
-      }
-      const sub = await fetchManifestText(variantUrl, signal);
-      if (!sub) continue;
-      const inspected = await inspectManifest(
-        variantUrl,
-        sub,
-        signal,
-        depth + 1,
-      );
-      if (inspected.codec !== "H265") return inspected;
-      if (!hevc) hevc = inspected;
-    }
-    return hevc ?? { text, url: manifestUrl, codec: "unknown" };
-  }
-
-  const codec = await detectCodec(manifestUrl, text, signal);
-  return { text, url: manifestUrl, codec };
-}
-
 /** 探测单条 JSON 解析线路，返回真实清单与视频编码 */
 async function probeRoute(
   route: OfficialRoute,
@@ -881,16 +825,8 @@ async function probeRoute(
   const text = await fetchManifestText(playUrl, signal);
   if (!text) throw new Error("获取播放清单失败");
   // 已知编码时跳过下载分片探测，直接按缓存返回，显著降低翻集延迟
-  if (knownCodec) {
-    return { route, playUrl, text, codec: knownCodec };
-  }
-  const inspected = await inspectManifest(playUrl, text, signal);
-  return {
-    route,
-    playUrl: inspected.url,
-    text: inspected.text,
-    codec: inspected.codec,
-  };
+  const codec = knownCodec ?? (await detectCodec(playUrl, text, signal));
+  return { route, playUrl, text, codec };
 }
 
 /** 媒体代理地址：清单和分片都通过本地会话代理，旧会话会失效 */
@@ -971,6 +907,20 @@ function sendManifestText(
   res.setHeader("Cache-Control", "no-cache");
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.send(rewriteManifestForSession(text, manifestUrl, sessionId, base));
+}
+
+/** 拉取 m3u8 并按当前播放会话改写后返回；新会话会让旧会话的分片请求失效 */
+async function sendSessionManifest(
+  res: Response,
+  manifestUrl: string,
+  sessionKey: string,
+  base: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const text = await fetchManifestText(manifestUrl, signal);
+  if (!text) return false;
+  sendManifestText(res, text, manifestUrl, sessionKey, base);
+  return true;
 }
 
 /**
@@ -1236,12 +1186,6 @@ async function resolveJsonPlayback(
       // H.264（或加密/无法识别编码但可播放）直接返回
       routeCodecCache.set(cacheKeyOf(route), { codec: "H264", at: Date.now() });
       preferredRouteId = route.id;
-      console.info(
-        chalk.cyan("[stream]"),
-        route.id,
-        host,
-        result.codec,
-      );
       return { kind: "manifest", text: result.text!, url: result.playUrl };
     } catch (error) {
       lastError = (error as Error).message;
@@ -1274,12 +1218,6 @@ async function resolveJsonPlayback(
 
   // 所有线路都是 H.265，只能返回其中一个（设备支持 HEVC 时仍可播放）
   if (hevcCandidate) {
-    console.info(
-      chalk.cyan("[stream]"),
-      hevcCandidate.route.id,
-      host,
-      "H265(仅剩H265)",
-    );
     return {
       kind: "manifest",
       text: hevcCandidate.text!,
@@ -1356,66 +1294,28 @@ app.get(
 
     // 直链：m3u8 返回重写后的清单，其它格式直接跳转
     if (/\.(m3u8|mp4|flv|avi|mkv|rm|wmv|mpg)(\?.*)?$/i.test(target)) {
-      if (/\.m3u8(\?|$)/i.test(target)) {
-        const text = await fetchManifestText(target);
-        if (text) {
-          // 直链同样校验编码：只有 H.265 分支时换官方源，避免只有声音没画面
-          const inspected = await inspectManifest(target, text);
-          console.info(
-            chalk.cyan("[stream]"),
-            "direct",
-            (() => {
-              try {
-                return new URL(inspected.url).host;
-              } catch {
-                return target.slice(0, 40);
-              }
-            })(),
-            inspected.codec,
-          );
-          if (inspected.codec === "H265" && source && id) {
-            const official = await findOfficialEpisode(source, id, target);
-            if (
-              official &&
-              !(
-                official.source === source &&
-                official.id === id &&
-                official.url === target
-              )
-            ) {
-              return res.redirect(
-                wrapPlayUrl(base, official.source, official.id, official.url),
-              );
-            }
-          }
-          sendManifestText(
-            res,
-            inspected.text,
-            inspected.url,
-            targetKey,
-            base,
-          );
-          return;
-        }
-        // 直链清单失效（例如自营源返回 403）时，换成官方源的同一集再解析
-        if (source && id) {
-          const official = await findOfficialEpisode(source, id, target);
-          if (
-            official &&
-            !(
-              official.source === source &&
-              official.id === id &&
-              official.url === target
-            )
-          ) {
-            return res.redirect(
-              wrapPlayUrl(base, official.source, official.id, official.url),
-            );
-          }
-        }
-        return res.redirect(target);
+      if (
+        /\.m3u8(\?|$)/i.test(target) &&
+        (await sendSessionManifest(res, target, targetKey, base))
+      ) {
+        return;
       }
-      // 非 m3u8 直链直接跳转
+      // 直链清单失效（例如自营源返回 403）时，换成官方源的同一集再解析
+      if (/\.m3u8(\?|$)/i.test(target) && source && id) {
+        const official = await findOfficialEpisode(source, id, target);
+        if (
+          official &&
+          !(
+            official.source === source &&
+            official.id === id &&
+            official.url === target
+          )
+        ) {
+          return res.redirect(
+            wrapPlayUrl(base, official.source, official.id, official.url),
+          );
+        }
+      }
       return res.redirect(target);
     }
     if (!source || !id) {
