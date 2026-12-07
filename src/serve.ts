@@ -805,7 +805,6 @@ async function probeRoute(
   grant: string,
   cookie: string,
   signal?: AbortSignal,
-  knownCodec?: "H264" | "H265",
 ): Promise<RouteProbeResult> {
   const authorization = await fetchAuthorization(
     route.id,
@@ -828,8 +827,9 @@ async function probeRoute(
   }
   const text = await fetchManifestText(playUrl, signal);
   if (!text) throw new Error("获取播放清单失败");
-  // 已知编码时跳过下载分片探测，直接按缓存返回，显著降低翻集延迟
-  const codec = knownCodec ?? (await detectCodec(playUrl, text, signal));
+  // 必须校验首个分片：404/403/返回网页时说明该线路已失效，换下一条
+  const codec = await detectCodec(playUrl, text, signal);
+  if (codec === "invalid") throw new Error("该线路分片不可用");
   return { route, playUrl, text, codec };
 }
 
@@ -958,21 +958,22 @@ function detectCodecFromBuffer(buf: Buffer): "H264" | "H265" | "unknown" {
 
 /**
  * 探测 m3u8 首个分片的视频编码。
- * 部分设备的播放器解不了 H.265，会表现为只有声音没画面。
+ * - H.265 会被单独标记，供上层回退到 H.264 线路；
+ * - 分片 404/403/返回网页等无效情况标记为 invalid，供上层换线路。
  */
 async function detectCodec(
   manifestUrl: string,
   text: string,
   signal?: AbortSignal,
   depth = 0,
-): Promise<"H264" | "H265" | "unknown"> {
+): Promise<"H264" | "H265" | "unknown" | "invalid"> {
   if (depth > 2) return "unknown";
   const base = new URL(manifestUrl);
   const first = text
     .split(/\r?\n/)
     .map((line) => line.trim())
     .find((line) => line && !line.startsWith("#"));
-  if (!first) return "unknown";
+  if (!first) return "invalid";
 
   let segmentUrl: string;
   try {
@@ -984,11 +985,11 @@ async function detectCodec(
   // master 清单：继续取下一层
   if (/\.m3u8(\?|$)/i.test(segmentUrl)) {
     const sub = await fetchManifestText(segmentUrl, signal);
-    return sub ? detectCodec(segmentUrl, sub, signal, depth + 1) : "unknown";
+    return sub ? detectCodec(segmentUrl, sub, signal, depth + 1) : "invalid";
   }
 
   try {
-    const { data } = await axios.get<ArrayBuffer>(segmentUrl, {
+    const { data, status } = await axios.get<ArrayBuffer>(segmentUrl, {
       responseType: "arraybuffer",
       timeout: 15000,
       signal,
@@ -999,7 +1000,15 @@ async function detectCodec(
       },
       validateStatus: () => true,
     });
-    return detectCodecFromBuffer(Buffer.from(data));
+    // 分片返回 404/403 或空数据，说明这条线路不可用
+    if ((status !== 200 && status !== 206) || !data) return "invalid";
+    const buf = Buffer.from(data);
+    if (buf.length === 0) return "invalid";
+    // 返回 HTML 错误页同样视为不可用
+    if (buf.subarray(0, 16).toString("utf8").trimStart().startsWith("<")) {
+      return "invalid";
+    }
+    return detectCodecFromBuffer(buf);
   } catch {
     return "unknown";
   }
@@ -1168,15 +1177,7 @@ async function resolveJsonPlayback(
 
   for (const route of routes) {
     const attempt = () =>
-      probeRoute(
-        route,
-        target,
-        source,
-        grant,
-        cookie,
-        undefined,
-        cachedCodec(route) ?? undefined,
-      );
+      probeRoute(route, target, source, grant, cookie, undefined);
     try {
       const result = await attempt();
       if (result.codec === "direct") {
@@ -1270,10 +1271,11 @@ app.get(
       return res.status(400).send("缺少播放地址");
     }
 
-    // 播放器探测请求，直接返回清单类型，避免重复走解析
+    // 播放器探测请求：返回一个最小清单，带非零 Content-Length，
+    // 避免部分播放器用 HEAD 判断“无数据”而放弃播放。
     if (req.method === "HEAD") {
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
-      return res.status(200).end();
+      return res.status(200).send("#EXTM3U\n");
     }
 
     const base = requestBase(req);
